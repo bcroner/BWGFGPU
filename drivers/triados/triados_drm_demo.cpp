@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -189,19 +190,38 @@ int main(int argc, char** argv) {
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_rays);
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_cores);
 
-    // Enable HDMI/DP TMDS Scanout PHY (GPU_CTRL = 0x5: enable CP + TMDS scanout) and scan 1 full frame
+    // Allocate 256-word stereo PCM audio ring GEM BO & submit via DRM_IOCTL_BWGF_AUDIO_SUBMIT
+    DrmBwgfGemCreate aud_bo{256 * 8};
+    drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &aud_bo);
+    std::vector<uint64_t> pcm_ring(256, 0);
+    for (uint32_t i = 0; i < 128; ++i) {
+        int16_t l0 = static_cast<int16_t>(16000.0 * std::sin(2.0 * 3.14159265 * (2 * i) / 32.0));
+        int16_t r0 = static_cast<int16_t>(16000.0 * std::cos(2.0 * 3.14159265 * (2 * i) / 32.0));
+        int16_t l1 = static_cast<int16_t>(16000.0 * std::sin(2.0 * 3.14159265 * (2 * i + 1) / 32.0));
+        int16_t r1 = static_cast<int16_t>(16000.0 * std::cos(2.0 * 3.14159265 * (2 * i + 1) / 32.0));
+        uint32_t s0 = (uint32_t(uint16_t(r0)) << 16) | uint16_t(l0);
+        uint32_t s1 = (uint32_t(uint16_t(r1)) << 16) | uint16_t(l1);
+        pcm_ring[i] = (uint64_t(s1) << 32) | s0;
+    }
+    drm.gem_write(aud_bo.handle, pcm_ring.data(), pcm_ring.size() * 8);
+    DrmBwgfAudioSubmit aud_sub{aud_bo.handle, 128, 16};
+    drm.ioctl(DrmIoctl::BWGF_AUDIO_SUBMIT, &aud_sub);
+
+    // Enable HDMI/DP TMDS Scanout PHY (GPU_CTRL = 0x5) & stream synchronized A/V DMA packets for 1 full frame
     bus.mmio_wr(0x008, 0x5);
-    uint32_t tmds_active_px = 0, vsync_pulses = 0;
+    uint32_t tmds_active_px = 0, vsync_pulses = 0, hdmi_aud_pkts = 0;
     uint16_t last_tmds0 = 0;
     for (uint32_t c = 0; c < 40000; ++c) {
         tick();
         if (rtl.hdmi_de) { tmds_active_px++; last_tmds0 = rtl.hdmi_tmds_ch0; }
+        if (rtl.hdmi_aud_pkt_valid) { hdmi_aud_pkts++; }
         if (rtl.hdmi_vsync_irq) { vsync_pulses++; break; }
     }
     bus.mmio_wr(0x008, 0x1);
+    uint32_t aud_samples = bus.mmio_rd(0x098);
 
-    std::printf("[TriadOS DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | Cores=%u | HDMI_DE_Px=%u | VSYNC=%u | TMDS0=0x%03X | Cycles=%u\n",
-                p_id.value, sub.out_fence, p_rays.value, p_cores.value, tmds_active_px, vsync_pulses, last_tmds0, p_cyc.value);
+    std::printf("[TriadOS A/V DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | HDMI_DE_Px=%u | VSYNC=%u | AudPkts=%u (Samples=%u) | Cycles=%u\n",
+                p_id.value, sub.out_fence, p_rays.value, tmds_active_px, vsync_pulses, hdmi_aud_pkts, aud_samples, p_cyc.value);
 
     std::vector<uint32_t> fb;
     drm.read_scanout(fb);

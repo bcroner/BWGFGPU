@@ -18,7 +18,8 @@ enum class DrmIoctl : uint32_t {
     BWGF_SUBMIT         = 0xC0206403U,
     BWGF_WAIT_FENCE     = 0xC0106404U,
     MODE_SET_CRTC       = 0x40186405U,
-    MODE_PAGE_FLIP      = 0x40106406U
+    MODE_PAGE_FLIP      = 0x40106406U,
+    BWGF_AUDIO_SUBMIT   = 0xC0186407U
 };
 
 enum class BwgfParam : uint32_t {
@@ -57,6 +58,12 @@ struct DrmModeCrtc {
 struct DrmModePageFlip {
     uint32_t fb_gem_handle{0};
     uint32_t flags{0};
+};
+
+struct DrmBwgfAudioSubmit {
+    uint32_t pcm_gem_handle{0};
+    uint32_t word_count{0};
+    uint8_t  clk_div{12};
 };
 
 struct GemBufferObject {
@@ -139,6 +146,18 @@ public:
                 scanout_handle_ = f->fb_gem_handle;
                 hw_.write_reg(MmioReg::FB_BASE_LO, static_cast<uint32_t>(it->second.paddr & 0xFFFF'FFFFULL));
                 hw_.write_reg(MmioReg::FB_BASE_HI, static_cast<uint32_t>(it->second.paddr >> 32));
+                return 0;
+            }
+            case DrmIoctl::BWGF_AUDIO_SUBMIT: {
+                auto* a = static_cast<DrmBwgfAudioSubmit*>(arg);
+                auto it = bos_.find(a->pcm_gem_handle);
+                if (it == bos_.end() || a->word_count == 0) return -6;
+                hw_.write_reg(MmioReg::AUD_CTRL, 0x2); // Soft reset audio ring
+                hw_.write_reg(MmioReg::AUD_RING_BASE_LO, static_cast<uint32_t>(it->second.paddr & 0xFFFF'FFFFULL));
+                hw_.write_reg(MmioReg::AUD_RING_BASE_HI, static_cast<uint32_t>(it->second.paddr >> 32));
+                hw_.write_reg(MmioReg::AUD_RING_SIZE, 256);
+                hw_.write_reg(MmioReg::AUD_RING_TAIL, a->word_count);
+                hw_.write_reg(MmioReg::AUD_CTRL, (static_cast<uint32_t>(a->clk_div) << 8) | 0x1U);
                 return 0;
             }
             default:

@@ -5,7 +5,9 @@ module bwgfgpu_top (
     output logic dma_rd_req, output logic [63:0] dma_rd_addr, input logic dma_rd_valid, input logic [63:0] dma_rd_data,
     output logic fb_wr_req, output logic [63:0] fb_wr_addr, output logic [63:0] fb_wr_data, input logic fb_wr_ready,
     output logic hdmi_hsync, output logic hdmi_vsync, output logic hdmi_de, output logic hdmi_vsync_irq,
-    output logic [9:0] hdmi_tmds_ch0, output logic [9:0] hdmi_tmds_ch1, output logic [9:0] hdmi_tmds_ch2
+    output logic [9:0] hdmi_tmds_ch0, output logic [9:0] hdmi_tmds_ch1, output logic [9:0] hdmi_tmds_ch2,
+    output logic hdmi_aud_pkt_valid, output logic [31:0] hdmi_aud_pkt_data,
+    output logic i2s_bclk, output logic i2s_lrclk, output logic i2s_sdata
 );
     logic igdc_start, igdc_done, igdc_err, ddg_start, ddg_done, rt_start, rt_done, rast_start, rast_done;
     logic [63:0] igdc_src_addr, fb_base_addr, cmd_dma_addr, igdc_dma_addr, rt_fb_addr, rast_fb_addr, rt_fb_data, rast_fb_data;
@@ -28,11 +30,19 @@ module bwgfgpu_top (
         if (!rst_n) scan_enable <= 1'b0;
         else if (mmio_valid && mmio_we && (mmio_addr == 12'h008)) scan_enable <= mmio_wdata[2];
 
-    assign dma_rd_req     = igdc_dma_req | scan_dma_req | cmd_dma_req;
-    assign dma_rd_addr    = igdc_dma_req ? igdc_dma_addr : (scan_dma_req ? scan_dma_addr : cmd_dma_addr);
+    logic aud_dma_req, aud_dma_valid, aud_enable, aud_reset, aud_underrun_irq;
+    logic [7:0]  aud_clk_div;
+    logic [63:0] aud_dma_addr, aud_ring_base;
+    logic [31:0] aud_ring_size, aud_ring_tail, aud_ring_head, aud_sample_cnt;
+
+    assign dma_rd_req     = igdc_dma_req | scan_dma_req | aud_dma_req | cmd_dma_req;
+    assign dma_rd_addr    = igdc_dma_req ? igdc_dma_addr :
+                            (scan_dma_req ? scan_dma_addr :
+                            (aud_dma_req ? aud_dma_addr : cmd_dma_addr));
     assign igdc_dma_valid = dma_rd_valid && dma_grant_igdc;
-    assign scan_dma_valid = dma_rd_valid && !dma_grant_igdc && !cmd_dma_req;
-    assign cmd_dma_valid  = dma_rd_valid && !dma_grant_igdc && !scan_dma_req;
+    assign scan_dma_valid = dma_rd_valid && !dma_grant_igdc && scan_dma_req;
+    assign aud_dma_valid  = dma_rd_valid && !dma_grant_igdc && !scan_dma_req && aud_dma_req;
+    assign cmd_dma_valid  = dma_rd_valid && !dma_grant_igdc && !scan_dma_req && !aud_dma_req;
     assign fb_wr_req = rt_fb_req | rast_fb_req; assign fb_wr_addr = rt_fb_req ? rt_fb_addr : rast_fb_addr; assign fb_wr_data = rt_fb_req ? rt_fb_data : rast_fb_data;
 
     logic [63:0] l1_sram [0:262143]; logic igdc_sram_we, ddg_sram_we;
@@ -57,7 +67,10 @@ module bwgfgpu_top (
         .rast_start(rast_start), .rast_vert_count(rast_vert_count), .rast_inst_count(rast_inst_count), .mesh_vbo_addr(mesh_vbo_addr), .mesh_tri_count(mesh_tri_count), .rast_done(rast_done),
         .icache_we(icache_we), .icache_waddr(icache_waddr), .icache_wdata(icache_wdata),
         .wave_start(wave_start), .wave_entry_pc(wave_entry_pc), .wave_count(wave_count), .active_cores(active_cores), .wave_done(wave_done), .wave_fault(wave_fault), .wave_out_lo(wave_out_v254[31:0]),
-        .fb_base_addr(fb_base_addr), .fb_width(fb_width), .fb_height(fb_height)
+        .fb_base_addr(fb_base_addr), .fb_width(fb_width), .fb_height(fb_height),
+        .aud_enable(aud_enable), .aud_reset(aud_reset), .aud_clk_div(aud_clk_div),
+        .aud_ring_base(aud_ring_base), .aud_ring_size(aud_ring_size), .aud_ring_tail(aud_ring_tail),
+        .aud_ring_head(aud_ring_head), .aud_sample_cnt(aud_sample_cnt), .aud_underrun_irq(aud_underrun_irq)
     );
     bwgf_wavefront_sched #(.NUM_CORES(8)) u_wave_sched (
         .clk(clk), .rst_n(rst_n), .icache_we(icache_we), .icache_waddr(icache_waddr), .icache_wdata(icache_wdata),
@@ -92,5 +105,16 @@ module bwgfgpu_top (
         .hsync(hdmi_hsync), .vsync(hdmi_vsync), .de(hdmi_de), .vsync_irq(hdmi_vsync_irq),
         .frame_count(hdmi_frame_cnt),
         .tmds_ch0(hdmi_tmds_ch0), .tmds_ch1(hdmi_tmds_ch1), .tmds_ch2(hdmi_tmds_ch2)
+    );
+    bwgf_av_dma_engine u_av_dma (
+        .clk(clk), .rst_n(rst_n),
+        .aud_enable(aud_enable), .aud_reset(aud_reset), .aud_clk_div(aud_clk_div),
+        .aud_ring_base(aud_ring_base), .aud_ring_size(aud_ring_size), .aud_ring_tail(aud_ring_tail),
+        .aud_ring_head(aud_ring_head), .aud_sample_cnt(aud_sample_cnt), .aud_underrun_irq(aud_underrun_irq),
+        .aud_dma_req(aud_dma_req), .aud_dma_addr(aud_dma_addr),
+        .aud_dma_valid(aud_dma_valid), .aud_dma_data(dma_rd_data),
+        .hdmi_de(hdmi_de), .hdmi_vsync(hdmi_vsync),
+        .hdmi_aud_pkt_valid(hdmi_aud_pkt_valid), .hdmi_aud_pkt_data(hdmi_aud_pkt_data),
+        .i2s_bclk(i2s_bclk), .i2s_lrclk(i2s_lrclk), .i2s_sdata(i2s_sdata)
     );
 endmodule

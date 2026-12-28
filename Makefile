@@ -6,7 +6,7 @@ RTL_SRCS := rtl/top/bwgfgpu_top.sv \
             rtl/rt/bvh_rt_unit.sv \
             rtl/raster/tile_rasterizer.sv \
             rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv \
-            rtl/display/bwgf_hdmi_phy.sv
+            rtl/display/bwgf_hdmi_phy.sv rtl/audio/bwgf_av_dma_engine.sv
 
 sim:
 	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN \
@@ -15,7 +15,7 @@ sim:
 
 lint_shader:
 	$(VERILATOR) --lint-only -Wall -Wno-UNUSED rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv \
-            rtl/display/bwgf_hdmi_phy.sv
+            rtl/display/bwgf_hdmi_phy.sv rtl/audio/bwgf_av_dma_engine.sv
 
 clean:
 	rm -rf obj_dir bwgfgpu_out.ppm
