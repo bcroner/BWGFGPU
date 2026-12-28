@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < n; i += 8) { uint64_t w=0; std::memcpy(&w, static_cast<const uint8_t*>(s)+i, std::min<size_t>(8, n-i)); ram[a+i]=w; }
         },
         .dma_read = [&](uint64_t a, void* d, size_t n) {
-            for (size_t i = 0; i < n; i += 8) { uint64_t w=ram[a+i]; std::memcpy(static_cast<uint8_t*>(d)+i, &w, std::min<size_t>(8, n-i)); }
+            if (a >= 0x30000000ULL) { for (size_t i = 0; i < n; i += 4) { uint32_t px = uint32_t(ram[a+i]); std::memcpy(static_cast<uint8_t*>(d)+i, &px, 4); } } else { for (size_t i = 0; i < n; i += 8) { uint64_t w=ram[a+i]; std::memcpy(static_cast<uint8_t*>(d)+i, &w, std::min<size_t>(8, n-i)); } }
         },
         .advance_clock = [&](uint32_t n) { for (uint32_t i = 0; i < n; ++i) tick(); }
     };
