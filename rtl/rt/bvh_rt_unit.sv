@@ -31,7 +31,7 @@ module bvh_rt_unit (
     input  logic        fb_wr_ready
 );
 
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         IDLE, RAY_GEN,
         BVH_POP, BVH_RD0_REQ, BVH_RD0_WT, BVH_RD0_CAP, BVH_RD1_REQ, BVH_RD1_WT, BVH_TEST,
         TRI_RD_REQ, TRI_RD_LATCH, TRI_RD_CAP, MT_TEST,
@@ -144,7 +144,7 @@ module bvh_rt_unit (
                     if (bvh_sp == 6'd0) begin
                         state <= shadow_mode ? WRITE_OUT : BOUNCE_STEP;
                     end else begin
-                        cur_node <= bvh_stack[bvh_sp - 6'd1];
+                        cur_node <= bvh_stack[5'(bvh_sp - 6'd1)];
                         bvh_sp   <= bvh_sp - 6'd1;
                         state    <= BVH_RD0_REQ;
                     end
@@ -191,8 +191,8 @@ module bvh_rt_unit (
                             state   <= (r_or_cnt[6:0] == 7'd0) ? BVH_POP : TRI_RD_REQ;
                         end else begin
                             if (bvh_sp < 6'd30) begin
-                                bvh_stack[bvh_sp]        <= r_or_cnt;
-                                bvh_stack[bvh_sp + 6'd1] <= l_or_first;
+                                bvh_stack[bvh_sp[4:0]]        <= r_or_cnt;
+                                bvh_stack[5'(bvh_sp + 6'd1)] <= l_or_first;
                                 bvh_sp                   <= bvh_sp + 6'd2;
                             end
                             state <= BVH_POP;
