@@ -207,7 +207,7 @@ module tile_rasterizer (
                     else final_rgba <= {8'hFF, alpha_blend_ch(sc[23:16], dc[23:16], sa), alpha_blend_ch(sc[15:8], dc[15:8], sa), alpha_blend_ch(sc[7:0], dc[7:0], sa)};
                     state <= S_READ;
                 end
-                S_READ: begin sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h18000 + cur_pidx[17:0]; state <= S_LATCH; end
+                S_READ: begin sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h1C000 + cur_pidx[17:0]; state <= S_LATCH; end
                 S_LATCH: state <= S_WAIT;
                 S_WAIT: begin
                     // Modulate receiver geometry (frag_z >= 0x3000) with ray-traced shadow mask (42% sky ambient)

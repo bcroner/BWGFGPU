@@ -195,7 +195,7 @@ module bvh_rt_unit (
                     if (shadow_mode) begin
                         sram_req   <= 1'b1;
                         sram_we    <= 1'b1;
-                        sram_addr  <= 18'h18000 + pidx[17:0];
+                        sram_addr  <= 18'h1C000 + pidx[17:0];
                         sram_wdata <= {63'd0, hit_any};
                         state      <= NEXT_PIXEL;
                     end else if (fb_wr_ready) begin
