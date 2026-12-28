@@ -33,6 +33,11 @@ module ddg_core (
     logic [31:0] mcol [0:2];
     logic        subdivide;
 
+    function automatic logic [15:0] avg16(input logic [15:0] a, input logic [15:0] b);
+        automatic logic [16:0] s = {1'b0, a} + {1'b0, b};
+        return s[16:1];
+    endfunction
+
     function automatic logic [7:0] avg_u8(input logic [7:0] a, input logic [7:0] b, input logic [7:0] boost);
         automatic logic [9:0] s = ({2'd0, a} + {2'd0, b}) >> 1;
         automatic logic [9:0] boosted = s + {2'd0, boost};
@@ -100,12 +105,12 @@ module ddg_core (
                     // Compute 3 edge midpoints with normal-directed curvature displacement (-disp_z toward camera)
                     for (int e = 0; e < 3; e++) begin
                         automatic int n = (e == 2) ? 0 : (e + 1);
-                        automatic logic [15:0] raw_z = ({1'b0, vz[e]} + {1'b0, vz[n]}) >> 1;
-                        mx[e]   <= ({1'b0, vx[e]} + {1'b0, vx[n]}) >> 1;
-                        my[e]   <= ({1'b0, vy[e]} + {1'b0, vy[n]}) >> 1;
+                        automatic logic [15:0] raw_z = avg16(vz[e], vz[n]);
+                        mx[e]   <= avg16(vx[e], vx[n]);
+                        my[e]   <= avg16(vy[e], vy[n]);
                         mz[e]   <= (raw_z > (disp_z + 16'h0400)) ? (raw_z - disp_z) : 16'h0400;
-                        mu[e]   <= ({1'b0, vu[e]} + {1'b0, vu[n]}) >> 1;
-                        mv[e]   <= ({1'b0, vv[e]} + {1'b0, vv[n]}) >> 1;
+                        mu[e]   <= avg16(vu[e], vu[n]);
+                        mv[e]   <= avg16(vv[e], vv[n]);
                         mcol[e] <= blend_mid_rgba(vcol[e], vcol[n], 8'd42); // Curvature ridge specular highlight
                     end
 
