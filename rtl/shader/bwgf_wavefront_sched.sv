@@ -123,7 +123,7 @@ module bwgf_wavefront_sched #(
                 latched_pc     <= 10'd0;
                 core_done_mask <= 8'd0;
                 core_start     <= 8'hFF;
-            end else if (tile_disp_busy) begin
+            end else if (tile_disp_busy && (core_start == 8'd0)) begin
                 core_done_mask <= core_done_mask | core_done;
                 if (&(core_done_mask | core_done)) begin
                     tile_disp_busy <= 1'b0;

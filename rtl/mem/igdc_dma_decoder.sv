@@ -46,8 +46,8 @@ module igdc_dma_decoder (
                 WAIT_DMA: if (dma_rd_valid) begin
                     cur_src   <= cur_src + 64'd8;
                     bytes_rem <= (bytes_rem >= 24'd8) ? (bytes_rem - 24'd8) : 24'd0;
-                    if (dma_rd_data[63:56] == 8'h00) begin
-                        sram_we <= 1'b1; sram_waddr <= wr_ptr; sram_wdata <= {8'd0, dma_rd_data[55:0]};
+                    if (dma_rd_data[63:56] != 8'h01) begin
+                        sram_we <= 1'b1; sram_waddr <= wr_ptr; sram_wdata <= dma_rd_data;
                         wr_ptr <= wr_ptr + 18'd1; state <= FETCH;
                     end else if (dma_rd_data[63:56] == 8'h01) begin
                         rle_cnt <= dma_rd_data[55:40];
