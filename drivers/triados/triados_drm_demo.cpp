@@ -189,8 +189,19 @@ int main(int argc, char** argv) {
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_rays);
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_cores);
 
-    std::printf("[TriadOS DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | Cores=%u | Cycles=%u\n",
-                p_id.value, sub.out_fence, p_rays.value, p_cores.value, p_cyc.value);
+    // Enable HDMI/DP TMDS Scanout PHY (GPU_CTRL = 0x5: enable CP + TMDS scanout) and scan 1 full frame
+    bus.mmio_wr(0x008, 0x5);
+    uint32_t tmds_active_px = 0, vsync_pulses = 0;
+    uint16_t last_tmds0 = 0;
+    for (uint32_t c = 0; c < 40000; ++c) {
+        tick();
+        if (rtl.hdmi_de) { tmds_active_px++; last_tmds0 = rtl.hdmi_tmds_ch0; }
+        if (rtl.hdmi_vsync_irq) { vsync_pulses++; break; }
+    }
+    bus.mmio_wr(0x008, 0x1);
+
+    std::printf("[TriadOS DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | Cores=%u | HDMI_DE_Px=%u | VSYNC=%u | TMDS0=0x%03X | Cycles=%u\n",
+                p_id.value, sub.out_fence, p_rays.value, p_cores.value, tmds_active_px, vsync_pulses, last_tmds0, p_cyc.value);
 
     std::vector<uint32_t> fb;
     drm.read_scanout(fb);

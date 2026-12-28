@@ -3,7 +3,9 @@ module bwgfgpu_top (
     input logic clk, input logic rst_n,
     input logic mmio_valid, input logic mmio_we, input logic [11:0] mmio_addr, input logic [31:0] mmio_wdata, output logic [31:0] mmio_rdata, output logic irq_out,
     output logic dma_rd_req, output logic [63:0] dma_rd_addr, input logic dma_rd_valid, input logic [63:0] dma_rd_data,
-    output logic fb_wr_req, output logic [63:0] fb_wr_addr, output logic [63:0] fb_wr_data, input logic fb_wr_ready
+    output logic fb_wr_req, output logic [63:0] fb_wr_addr, output logic [63:0] fb_wr_data, input logic fb_wr_ready,
+    output logic hdmi_hsync, output logic hdmi_vsync, output logic hdmi_de, output logic hdmi_vsync_irq,
+    output logic [9:0] hdmi_tmds_ch0, output logic [9:0] hdmi_tmds_ch1, output logic [9:0] hdmi_tmds_ch2
 );
     logic igdc_start, igdc_done, igdc_err, ddg_start, ddg_done, rt_start, rt_done, rast_start, rast_done;
     logic [63:0] igdc_src_addr, fb_base_addr, cmd_dma_addr, igdc_dma_addr, rt_fb_addr, rast_fb_addr, rt_fb_data, rast_fb_data;
@@ -19,8 +21,18 @@ module bwgfgpu_top (
         if (!rst_n) igdc_active <= 0; else if (igdc_start) igdc_active <= 1; else if (igdc_done) igdc_active <= 0;
     assign dma_grant_igdc = igdc_start || igdc_active;
 
-    assign dma_rd_req = igdc_dma_req | cmd_dma_req; assign dma_rd_addr = igdc_dma_req ? igdc_dma_addr : cmd_dma_addr;
-    assign igdc_dma_valid = dma_rd_valid && dma_grant_igdc; assign cmd_dma_valid = dma_rd_valid && !dma_grant_igdc;
+    logic scan_dma_req, scan_dma_valid, scan_enable;
+    logic [63:0] scan_dma_addr;
+    logic [31:0] hdmi_frame_cnt;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) scan_enable <= 1'b0;
+        else if (mmio_valid && mmio_we && (mmio_addr == 12'h008)) scan_enable <= mmio_wdata[2];
+
+    assign dma_rd_req     = igdc_dma_req | scan_dma_req | cmd_dma_req;
+    assign dma_rd_addr    = igdc_dma_req ? igdc_dma_addr : (scan_dma_req ? scan_dma_addr : cmd_dma_addr);
+    assign igdc_dma_valid = dma_rd_valid && dma_grant_igdc;
+    assign scan_dma_valid = dma_rd_valid && !dma_grant_igdc && !cmd_dma_req;
+    assign cmd_dma_valid  = dma_rd_valid && !dma_grant_igdc && !scan_dma_req;
     assign fb_wr_req = rt_fb_req | rast_fb_req; assign fb_wr_addr = rt_fb_req ? rt_fb_addr : rast_fb_addr; assign fb_wr_data = rt_fb_req ? rt_fb_data : rast_fb_data;
 
     logic [63:0] l1_sram [0:262143]; logic igdc_sram_we, ddg_sram_we;
@@ -71,5 +83,14 @@ module bwgfgpu_top (
         .clk(clk), .rst_n(rst_n), .start(rast_start), .vert_count(rast_vert_count), .inst_count(rast_inst_count), .mesh_vbo_addr(mesh_vbo_addr), .mesh_tri_count(mesh_tri_count), .fb_base(fb_base_addr),
         .fb_width(fb_width), .fb_height(fb_height), .done(rast_done), .use_shader_shade(shd_bound), .tile_disp_req(tile_disp_req), .tile_base_x(tile_base_x), .tile_base_y(tile_base_y), .tile_lane_uv(tile_lane_uv), .tile_lane_vcol(tile_lane_vcol), .tile_disp_done(tile_disp_done), .tile_lane_rgba(tile_lane_rgba), .sram_req(rast_sram_req), .sram_we(rast_sram_we), .sram_addr(rast_sram_raddr), .sram_wdata(rast_sram_wdata), .sram_rdata(l1_sram_rdata),
         .fb_wr_req(rast_fb_req), .fb_wr_addr(rast_fb_addr), .fb_wr_data(rast_fb_data), .fb_wr_ready(fb_wr_ready)
+    );
+    bwgf_hdmi_phy u_hdmi_phy (
+        .clk(clk), .rst_n(rst_n), .enable(scan_enable),
+        .fb_base_addr(fb_base_addr), .fb_width(fb_width), .fb_height(fb_height),
+        .scan_rd_req(scan_dma_req), .scan_rd_addr(scan_dma_addr),
+        .scan_rd_valid(scan_dma_valid), .scan_rd_data(dma_rd_data),
+        .hsync(hdmi_hsync), .vsync(hdmi_vsync), .de(hdmi_de), .vsync_irq(hdmi_vsync_irq),
+        .frame_count(hdmi_frame_cnt),
+        .tmds_ch0(hdmi_tmds_ch0), .tmds_ch1(hdmi_tmds_ch1), .tmds_ch2(hdmi_tmds_ch2)
     );
 endmodule
