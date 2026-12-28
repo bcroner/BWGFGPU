@@ -1,0 +1,19 @@
+name: BWGFGPU Verilator RTL CI
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verilator-sim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator build-essential
+      - name: Lint & Simulate BWGFGPU Top
+        run: make sim
+      - name: Verify Rendered Frame Output
+        run: test -s bwgfgpu_out.ppm
