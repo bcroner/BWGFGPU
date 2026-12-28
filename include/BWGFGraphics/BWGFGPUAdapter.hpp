@@ -185,12 +185,52 @@ struct RenderTelemetry {
     uint8_t active_shader_cores{0};
 };
 
+class BWGFGPUAdapter {
+public:
+    explicit BWGFGPUAdapter(HardwareBus bus, uint64_t ring=0x10000000ULL, uint64_t asset=0x20000000ULL, uint64_t shd=0x25000000ULL, uint64_t fb=0x30000000ULL, uint32_t rwords=256)
+        : bus_(std::move(bus)), ring_(ring), asset_base_(asset), asset_cur_(asset), shd_(shd), fb_(fb), rwords_(rwords) {}
+    bool initialize(uint16_t w, uint16_t h) {
+        if (!bus_.mmio_read || !bus_.mmio_write || read_mmio(MmioReg::GPU_ID) != GPU_ID_SIGNATURE) return false;
+        w_=w; h_=h; tail_=0; fence_=1; asset_cur_=asset_base_; cmd_.clear();
+        write_mmio(MmioReg::GPU_CTRL, 2); write_mmio(MmioReg::RING_BASE_LO, uint32_t(ring_)); write_mmio(MmioReg::RING_BASE_HI, uint32_t(ring_>>32));
+        write_mmio(MmioReg::RING_SIZE, rwords_); write_mmio(MmioReg::FB_BASE_LO, uint32_t(fb_)); write_mmio(MmioReg::FB_BASE_HI, uint32_t(fb_>>32));
+        write_mmio(MmioReg::FB_DIMS, (uint32_t(h)<<16)|w); write_mmio(MmioReg::IRQ_MASK, 7); write_mmio(MmioReg::GPU_CTRL, 1);
+        return true;
+    }
+    uint64_t enqueue_igdc_asset(const std::vector<uint64_t>& wds, uint32_t dst_off) {
+        uint64_t src = asset_cur_; size_t b = wds.size()*8; bus_.dma_write(src, wds.data(), b); asset_cur_ += (b+63ULL)&~63ULL;
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0)); cmd_.push_back(src); cmd_.push_back((uint64_t(dst_off)<<32)|uint32_t(b));
+        return src;
+    }
+    bool enqueue_bwgsl_shader(const std::string& src, uint16_t slot=0) {
+        auto ir = assemble_bwgsl(src); if (ir.empty()) return false;
+        bus_.dma_write(shd_, ir.data(), ir.size()*8);
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_SHADER, 2, 0, slot)); cmd_.push_back(shd_); cmd_.push_back(ir.size());
+        return true;
+    }
+    void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_RUN_SHADER, 0, cnt&0xF, pc)); }
+    void enqueue_ddg_pass(uint32_t cnt, uint16_t mode=0) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DDG_DISPATCH, 0, mode, cnt)); }
+    struct Vertex {
+        uint16_t x, y, z;
+        uint16_t u, v;
+        uint32_t abgr;
+    };
+    void enqueue_ddg_tessellate(uint32_t coarse_tri_count, uint32_t refined_vbo_byte_offset = 0x04000, uint32_t refined_tri_count = 0) {
+        cmd_.push_back(pack_cmd(static_cast<CmdOpcode>(0x03), 1, 0x0002, 0));
+        cmd_.push_back(coarse_tri_count);
+        if (refined_tri_count > 0) {
+            cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
+            cmd_.push_back(refined_vbo_byte_offset >> 3);
+            cmd_.push_back(refined_tri_count);
+        }
+    }
+
 struct SahBvhBuildResult {
     std::vector<Vertex>   ordered_verts;
     std::vector<uint64_t> bvh_nodes; // 2 words per node for L1 SRAM 0x10000 (byte 0x80000)
 };
 
-inline SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_t max_leaf_tris = 2) {
+static SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_t max_leaf_tris = 2) {
     struct TriInfo {
         uint32_t idx;
         uint16_t min_x, min_y, min_z, max_x, max_y, max_z;
@@ -300,45 +340,6 @@ inline SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_
     return res;
 }
 
-class BWGFGPUAdapter {
-public:
-    explicit BWGFGPUAdapter(HardwareBus bus, uint64_t ring=0x10000000ULL, uint64_t asset=0x20000000ULL, uint64_t shd=0x25000000ULL, uint64_t fb=0x30000000ULL, uint32_t rwords=256)
-        : bus_(std::move(bus)), ring_(ring), asset_base_(asset), asset_cur_(asset), shd_(shd), fb_(fb), rwords_(rwords) {}
-    bool initialize(uint16_t w, uint16_t h) {
-        if (!bus_.mmio_read || !bus_.mmio_write || read_mmio(MmioReg::GPU_ID) != GPU_ID_SIGNATURE) return false;
-        w_=w; h_=h; tail_=0; fence_=1; asset_cur_=asset_base_; cmd_.clear();
-        write_mmio(MmioReg::GPU_CTRL, 2); write_mmio(MmioReg::RING_BASE_LO, uint32_t(ring_)); write_mmio(MmioReg::RING_BASE_HI, uint32_t(ring_>>32));
-        write_mmio(MmioReg::RING_SIZE, rwords_); write_mmio(MmioReg::FB_BASE_LO, uint32_t(fb_)); write_mmio(MmioReg::FB_BASE_HI, uint32_t(fb_>>32));
-        write_mmio(MmioReg::FB_DIMS, (uint32_t(h)<<16)|w); write_mmio(MmioReg::IRQ_MASK, 7); write_mmio(MmioReg::GPU_CTRL, 1);
-        return true;
-    }
-    uint64_t enqueue_igdc_asset(const std::vector<uint64_t>& wds, uint32_t dst_off) {
-        uint64_t src = asset_cur_; size_t b = wds.size()*8; bus_.dma_write(src, wds.data(), b); asset_cur_ += (b+63ULL)&~63ULL;
-        cmd_.push_back(pack_cmd(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0)); cmd_.push_back(src); cmd_.push_back((uint64_t(dst_off)<<32)|uint32_t(b));
-        return src;
-    }
-    bool enqueue_bwgsl_shader(const std::string& src, uint16_t slot=0) {
-        auto ir = assemble_bwgsl(src); if (ir.empty()) return false;
-        bus_.dma_write(shd_, ir.data(), ir.size()*8);
-        cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_SHADER, 2, 0, slot)); cmd_.push_back(shd_); cmd_.push_back(ir.size());
-        return true;
-    }
-    void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_RUN_SHADER, 0, cnt&0xF, pc)); }
-    void enqueue_ddg_pass(uint32_t cnt, uint16_t mode=0) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DDG_DISPATCH, 0, mode, cnt)); }
-    struct Vertex {
-        uint16_t x, y, z;
-        uint16_t u, v;
-        uint32_t abgr;
-    };
-    void enqueue_ddg_tessellate(uint32_t coarse_tri_count, uint32_t refined_vbo_byte_offset = 0x04000, uint32_t refined_tri_count = 0) {
-        cmd_.push_back(pack_cmd(static_cast<CmdOpcode>(0x03), 1, 0x0002, 0));
-        cmd_.push_back(coarse_tri_count);
-        if (refined_tri_count > 0) {
-            cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
-            cmd_.push_back(refined_vbo_byte_offset >> 3);
-            cmd_.push_back(refined_tri_count);
-        }
-    }
     void enqueue_bind_mesh_with_bvh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
         SahBvhBuildResult bvh = build_sah_bvh(verts);
         enqueue_igdc_asset(bvh.bvh_nodes, 0x80000); // L1 SRAM word 0x10000 = BVH AABB tree
