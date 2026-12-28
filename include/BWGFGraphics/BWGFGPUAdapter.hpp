@@ -184,6 +184,122 @@ struct RenderTelemetry {
     uint32_t completed_fence{0}, core_cycles{0}, rays_intersected{0}, shader_reg254_q16{0};
     uint8_t active_shader_cores{0};
 };
+
+struct SahBvhBuildResult {
+    std::vector<Vertex>   ordered_verts;
+    std::vector<uint64_t> bvh_nodes; // 2 words per node for L1 SRAM 0x10000 (byte 0x80000)
+};
+
+inline SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_t max_leaf_tris = 2) {
+    struct TriInfo {
+        uint32_t idx;
+        uint16_t min_x, min_y, min_z, max_x, max_y, max_z;
+        float    cx, cy, cz;
+    };
+    const uint32_t ntris = static_cast<uint32_t>(verts.size() / 3);
+    SahBvhBuildResult res;
+    if (ntris == 0) return res;
+
+    std::vector<TriInfo> tris(ntris);
+    for (uint32_t i = 0; i < ntris; ++i) {
+        const Vertex& a = verts[i * 3 + 0];
+        const Vertex& b = verts[i * 3 + 1];
+        const Vertex& c = verts[i * 3 + 2];
+        TriInfo t{};
+        t.idx   = i;
+        t.min_x = std::min({a.x, b.x, c.x}); t.max_x = std::max({a.x, b.x, c.x});
+        t.min_y = std::min({a.y, b.y, c.y}); t.max_y = std::max({a.y, b.y, c.y});
+        t.min_z = std::min({a.z, b.z, c.z}); t.max_z = std::max({a.z, b.z, c.z});
+        t.cx    = (float(a.x) + b.x + c.x) / 3.0f;
+        t.cy    = (float(a.y) + b.y + c.y) / 3.0f;
+        t.cz    = (float(a.z) + b.z + c.z) / 3.0f;
+        tris[i] = t;
+    }
+
+    auto surface_area = [](uint16_t x0, uint16_t y0, uint16_t z0, uint16_t x1, uint16_t y1, uint16_t z1) -> float {
+        float dx = float(x1 - x0) + 1.0f, dy = float(y1 - y0) + 1.0f, dz = float(z1 - z0) + 1.0f;
+        return 2.0f * (dx * dy + dy * dz + dz * dx);
+    };
+
+    auto emit_node = [&](uint16_t x0, uint16_t y0, uint16_t z0, uint16_t x1, uint16_t y1, uint16_t z1,
+                         uint8_t l_or_first, uint8_t r_or_cnt) -> uint8_t {
+        uint8_t id = static_cast<uint8_t>(res.bvh_nodes.size() / 2);
+        uint64_t w0 = (uint64_t(z0) << 32) | (uint64_t(y0) << 16) | x0;
+        uint64_t w1 = (uint64_t(l_or_first) << 56) | (uint64_t(r_or_cnt) << 48) |
+                      (uint64_t(z1) << 32) | (uint64_t(y1) << 16) | x1;
+        res.bvh_nodes.push_back(w0);
+        res.bvh_nodes.push_back(w1);
+        return id;
+    };
+
+    std::vector<uint32_t> leaf_order;
+    leaf_order.reserve(ntris);
+
+    auto build_rec = [&](auto& self, uint32_t begin, uint32_t end, uint32_t depth) -> uint8_t {
+        uint16_t bx0 = 0xFFFF, by0 = 0xFFFF, bz0 = 0xFFFF, bx1 = 0, by1 = 0, bz1 = 0;
+        for (uint32_t i = begin; i < end; ++i) {
+            bx0 = std::min(bx0, tris[i].min_x); by0 = std::min(by0, tris[i].min_y); bz0 = std::min(bz0, tris[i].min_z);
+            bx1 = std::max(bx1, tris[i].max_x); by1 = std::max(by1, tris[i].max_y); bz1 = std::max(bz1, tris[i].max_z);
+        }
+        uint32_t count = end - begin;
+        if (count <= max_leaf_tris || depth >= 14 || (res.bvh_nodes.size() / 2) >= 240) {
+            uint8_t first = static_cast<uint8_t>(leaf_order.size());
+            for (uint32_t i = begin; i < end; ++i) leaf_order.push_back(tris[i].idx);
+            return emit_node(bx0, by0, bz0, bx1, by1, bz1, first, static_cast<uint8_t>(0x80U | (count & 0x7FU)));
+        }
+
+        float best_cost = std::numeric_limits<float>::max();
+        int best_axis = 0;
+        uint32_t best_mid = begin + count / 2;
+        float parent_sa = surface_area(bx0, by0, bz0, bx1, by1, bz1);
+
+        for (int axis = 0; axis < 3; ++axis) {
+            std::sort(tris.begin() + begin, tris.begin() + end, [&](const TriInfo& a, const TriInfo& b) {
+                float ca = (axis == 0) ? a.cx : ((axis == 1) ? a.cy : a.cz);
+                float cb = (axis == 0) ? b.cx : ((axis == 1) ? b.cy : b.cz);
+                return ca < cb;
+            });
+            for (uint32_t mid = begin + 1; mid < end; ++mid) {
+                uint16_t lx0 = 0xFFFF, ly0 = 0xFFFF, lz0 = 0xFFFF, lx1 = 0, ly1 = 0, lz1 = 0;
+                uint16_t rx0 = 0xFFFF, ry0 = 0xFFFF, rz0 = 0xFFFF, rx1 = 0, ry1 = 0, rz1 = 0;
+                for (uint32_t i = begin; i < mid; ++i) {
+                    lx0 = std::min(lx0, tris[i].min_x); ly0 = std::min(ly0, tris[i].min_y); lz0 = std::min(lz0, tris[i].min_z);
+                    lx1 = std::max(lx1, tris[i].max_x); ly1 = std::max(ly1, tris[i].max_y); lz1 = std::max(lz1, tris[i].max_z);
+                }
+                for (uint32_t i = mid; i < end; ++i) {
+                    rx0 = std::min(rx0, tris[i].min_x); ry0 = std::min(ry0, tris[i].min_y); rz0 = std::min(rz0, tris[i].min_z);
+                    rx1 = std::max(rx1, tris[i].max_x); ry1 = std::max(ry1, tris[i].max_y); rz1 = std::max(rz1, tris[i].max_z);
+                }
+                float cost = 0.5f + (surface_area(lx0, ly0, lz0, lx1, ly1, lz1) * float(mid - begin) +
+                                     surface_area(rx0, ry0, rz0, rx1, ry1, rz1) * float(end - mid)) / parent_sa;
+                if (cost < best_cost) { best_cost = cost; best_axis = axis; best_mid = mid; }
+            }
+        }
+
+        std::sort(tris.begin() + begin, tris.begin() + end, [&](const TriInfo& a, const TriInfo& b) {
+            float ca = (best_axis == 0) ? a.cx : ((best_axis == 1) ? a.cy : a.cz);
+            float cb = (best_axis == 0) ? b.cx : ((best_axis == 1) ? b.cy : b.cz);
+            return ca < cb;
+        });
+
+        uint8_t my_id = emit_node(bx0, by0, bz0, bx1, by1, bz1, 0, 0);
+        uint8_t left_id  = self(self, begin, best_mid, depth + 1);
+        uint8_t right_id = self(self, best_mid, end, depth + 1);
+        res.bvh_nodes[my_id * 2 + 1] = (uint64_t(left_id) << 56) | (uint64_t(right_id) << 48) |
+                                       (uint64_t(bz1) << 32) | (uint64_t(by1) << 16) | bx1;
+        return my_id;
+    };
+
+    build_rec(build_rec, 0, ntris, 0);
+    res.ordered_verts.reserve(verts.size());
+    for (uint32_t ti : leaf_order) {
+        res.ordered_verts.push_back(verts[ti * 3 + 0]);
+        res.ordered_verts.push_back(verts[ti * 3 + 1]);
+        res.ordered_verts.push_back(verts[ti * 3 + 2]);
+    }
+    return res;
+}
+
 class BWGFGPUAdapter {
 public:
     explicit BWGFGPUAdapter(HardwareBus bus, uint64_t ring=0x10000000ULL, uint64_t asset=0x20000000ULL, uint64_t shd=0x25000000ULL, uint64_t fb=0x30000000ULL, uint32_t rwords=256)
@@ -222,6 +338,11 @@ public:
             cmd_.push_back(refined_vbo_byte_offset >> 3);
             cmd_.push_back(refined_tri_count);
         }
+    }
+    void enqueue_bind_mesh_with_bvh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
+        SahBvhBuildResult bvh = build_sah_bvh(verts);
+        enqueue_igdc_asset(bvh.bvh_nodes, 0x80000); // L1 SRAM word 0x10000 = BVH AABB tree
+        enqueue_bind_mesh(bvh.ordered_verts, sram_byte_offset);
     }
     void enqueue_bind_mesh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
         std::vector<uint64_t> vbo_words;
