@@ -33,7 +33,7 @@ module bwgf_wavefront_sched #(
     input  logic [63:0] sram_rdata
 );
 
-    logic [7:0]  core_start, core_done, core_fault;
+    logic [7:0]  core_start, core_done, core_done_mask, core_fault;
     logic [7:0]  core_sram_req, core_sram_we, core_sram_grant;
     logic [17:0] core_sram_addr [0:NUM_CORES-1];
     logic [63:0] core_sram_wdata [0:NUM_CORES-1];
@@ -115,15 +115,17 @@ module bwgf_wavefront_sched #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             busy <= 0; tile_disp_busy <= 0; all_done <= 0; tile_disp_done <= 0;
-            any_fault <= 0; waves_rem <= 0; latched_pc <= 0; core_start <= 0;
+            any_fault <= 0; waves_rem <= 0; latched_pc <= 0; core_start <= 0; core_done_mask <= 0;
         end else begin
             all_done <= 0; tile_disp_done <= 0; core_start <= 0;
             if (tile_disp_req && !busy && !tile_disp_busy) begin
                 tile_disp_busy <= 1'b1;
                 latched_pc     <= 10'd0;
+                core_done_mask <= 8'd0;
                 core_start     <= 8'hFF;
             end else if (tile_disp_busy) begin
-                if (&core_done) begin
+                core_done_mask <= core_done_mask | core_done;
+                if (&(core_done_mask | core_done)) begin
                     tile_disp_busy <= 1'b0;
                     tile_disp_done <= 1'b1;
                 end
@@ -131,13 +133,14 @@ module bwgf_wavefront_sched #(
                 if (wave_count == 4'd0) all_done <= 1'b1;
                 else begin
                     busy <= 1'b1; any_fault <= 1'b0; latched_pc <= entry_pc;
-                    waves_rem <= wave_count; core_start <= 8'hFF;
+                    waves_rem <= wave_count; core_done_mask <= 8'd0; core_start <= 8'hFF;
                 end
             end else if (busy) begin
                 if (|core_fault) begin any_fault <= 1'b1; busy <= 1'b0; all_done <= 1'b1; end
-                else if (&core_done) begin
+                else core_done_mask <= core_done_mask | core_done;
+                if (&(core_done_mask | core_done)) begin
                     if (waves_rem <= 4'd1) begin busy <= 1'b0; all_done <= 1'b1; end
-                    else begin waves_rem <= waves_rem - 4'd1; core_start <= 8'hFF; end
+                    else begin waves_rem <= waves_rem - 4'd1; core_done_mask <= 8'd0; core_start <= 8'hFF; end
                 end
             end
         end
