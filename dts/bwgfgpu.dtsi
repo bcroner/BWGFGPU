@@ -1,0 +1,25 @@
+// BriansOmnibus / BriansTriadOS Device Tree Binding for BWGFGPU (Rev 0.1)
+/ {
+    soc {
+        bwgfgpu: gpu@40000000 {
+            compatible = "brianssoftware,bwgfgpu-0.1";
+            reg = <0x0 0x40000000 0x0 0x1000>;     // 4 KiB MMIO CSR Aperture
+            interrupt-parent = <&plic>;
+            interrupts = <42>;
+            memory-region = <&bwgfgpu_dma_pool>;
+            status = "okay";
+        };
+    };
+
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        bwgfgpu_dma_pool: bwgfgpu_dma@10000000 {
+            compatible = "shared-dma-pool";
+            reg = <0x0 0x10000000 0x0 0x24000000>; // Ring, .bdb Assets, & Framebuffer
+            no-map;
+        };
+    };
+};

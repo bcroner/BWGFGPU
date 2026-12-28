@@ -17,3 +17,8 @@ lint_shader:
 
 clean:
 	rm -rf obj_dir bwgfgpu_out.ppm
+
+omnibus:
+	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
+		--top-module bwgfgpu_top $(RTL_SRCS) sw/omnibus_bwgfgpu_bridge.cpp
+	./obj_dir/Vbwgfgpu_top
