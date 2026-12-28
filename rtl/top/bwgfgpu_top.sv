@@ -11,7 +11,8 @@ module bwgfgpu_top (
     logic [23:0] igdc_comp_len; logic [15:0] ddg_mode, rt_width, rt_height, fb_width, fb_height;
     logic cmd_dma_req, igdc_dma_req, cmd_dma_valid, igdc_dma_valid, dma_grant_igdc, rt_fb_req, rast_fb_req;
     logic icache_we, wave_start, wave_done, wave_fault, shd_sram_req, shd_sram_we;
-    logic [9:0] icache_waddr, wave_entry_pc; logic [3:0] wave_count; logic [7:0] active_cores; logic [63:0] icache_wdata, shd_sram_wdata; logic [17:0] shd_sram_addr; logic [127:0] wave_out_v254;
+    logic [9:0] icache_waddr, wave_entry_pc; logic [3:0] wave_count; logic [7:0] active_cores; logic [63:0] icache_wdata, shd_sram_wdata; logic [17:0] shd_sram_addr; logic [127:0] wave_out_v254; logic tile_disp_req, tile_disp_done, shd_bound; logic [15:0] tile_base_x, tile_base_y; logic [31:0] tile_lane_rgba [0:7];
+    always_ff @(posedge clk or negedge rst_n) if (!rst_n) shd_bound <= 0; else if (icache_we) shd_bound <= 1;
 
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) dma_grant_igdc <= 0; else if (igdc_dma_req) dma_grant_igdc <= 1; else if (cmd_dma_req) dma_grant_igdc <= 0;
@@ -22,7 +23,7 @@ module bwgfgpu_top (
 
     logic [63:0] l1_sram [0:65535]; logic igdc_sram_we, ddg_sram_we;
     logic [17:0] igdc_sram_waddr, ddg_sram_waddr, ddg_sram_raddr, rt_sram_raddr, rast_sram_raddr; logic [63:0] igdc_sram_wdata, ddg_sram_wdata, l1_sram_rdata;
-    wire [17:0] active_raddr = shd_sram_req ? shd_sram_addr : (rt_start ? rt_sram_raddr : (rast_start ? rast_sram_raddr : ddg_sram_raddr));
+    wire [17:0] active_raddr = shd_sram_req ? shd_sram_addr : ((u_rt.state != 0) ? rt_sram_raddr : ((u_raster.state != 0) ? rast_sram_raddr : ddg_sram_raddr));
 
     always_ff @(posedge clk) begin
         if (igdc_sram_we) l1_sram[igdc_sram_waddr[15:0]] <= igdc_sram_wdata;
@@ -45,7 +46,7 @@ module bwgfgpu_top (
     bwgf_wavefront_sched #(.NUM_CORES(8)) u_wave_sched (
         .clk(clk), .rst_n(rst_n), .icache_we(icache_we), .icache_waddr(icache_waddr), .icache_wdata(icache_wdata),
         .dispatch_start(wave_start), .entry_pc(wave_entry_pc), .wave_count(wave_count),
-        .all_done(wave_done), .any_fault(wave_fault), .active_mask(active_cores), .core0_v254(wave_out_v254),
+        .all_done(wave_done), .any_fault(wave_fault), .active_mask(active_cores), .core0_v254(wave_out_v254), .tile_disp_req(tile_disp_req), .tile_base_x(tile_base_x), .tile_base_y(tile_base_y), .tile_disp_done(tile_disp_done), .tile_lane_rgba(tile_lane_rgba),
         .sram_req(shd_sram_req), .sram_we(shd_sram_we), .sram_addr(shd_sram_addr), .sram_wdata(shd_sram_wdata), .sram_rdata(l1_sram_rdata)
     );
     igdc_dma_decoder u_igdc (
@@ -64,7 +65,7 @@ module bwgfgpu_top (
     );
     tile_rasterizer u_raster (
         .clk(clk), .rst_n(rst_n), .start(rast_start), .vert_count(rast_vert_count), .inst_count(rast_inst_count), .fb_base(fb_base_addr),
-        .fb_width(fb_width), .fb_height(fb_height), .done(rast_done), .sram_raddr(rast_sram_raddr), .sram_rdata(l1_sram_rdata),
+        .fb_width(fb_width), .fb_height(fb_height), .done(rast_done), .use_shader_shade(shd_bound), .tile_disp_req(tile_disp_req), .tile_base_x(tile_base_x), .tile_base_y(tile_base_y), .tile_disp_done(tile_disp_done), .tile_lane_rgba(tile_lane_rgba), .sram_raddr(rast_sram_raddr), .sram_rdata(l1_sram_rdata),
         .fb_wr_req(rast_fb_req), .fb_wr_addr(rast_fb_addr), .fb_wr_data(rast_fb_data), .fb_wr_ready(fb_wr_ready)
     );
 endmodule

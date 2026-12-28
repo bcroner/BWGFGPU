@@ -74,6 +74,8 @@ inline std::vector<uint64_t> assemble_bwgsl(const std::string& source) {
         const auto& t = parsed[pc];
         const std::string& op = t[0];
         if (op == "NOP")       bytecode.push_back(encode_ir(IrOpcode::IR_NOP, 0, 0, 0, 0));
+        else if (op == "TEX_SAMPLE") bytecode.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, parse_reg(t.at(1)), parse_reg(t.at(2)), 0, t.size() > 3 ? parse_imm32(t[3]) : 0));
+        else if (op == "TEX_SAMPLE") bytecode.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, parse_reg(t.at(1)), parse_reg(t.at(2)), 0, t.size() > 3 ? parse_imm32(t[3]) : 0));
         else if (op == "HALT") bytecode.push_back(encode_ir(IrOpcode::IR_HALT, 0, 0, 0, 0));
         else if (op == "EMIT") bytecode.push_back(encode_ir(IrOpcode::IR_EMIT, 0, 0, 0, 0));
         else if (op == "MOV") {

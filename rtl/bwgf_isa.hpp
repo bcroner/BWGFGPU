@@ -31,7 +31,7 @@ enum class IrOpcode : uint8_t {
     IR_NOP = 0x00, IR_MOV = 0x01, IR_FADD = 0x02, IR_FSUB = 0x03,
     IR_FMUL = 0x04, IR_FFMA = 0x05, IR_DOT3 = 0x08,
     IR_DDG_GAUSS_K = 0x24, IR_DDG_MEAN_H = 0x25,
-    IR_L1_LD4 = 0x40, IR_L1_ST4 = 0x41,
+    IR_L1_LD4 = 0x40, IR_L1_ST4 = 0x41, IR_TEX_SAMPLE = 0x43,
     IR_CMP_LT = 0x50, IR_SEL = 0x51, IR_JMP = 0x52, IR_BR_NZ = 0x53,
     IR_EMIT = 0x55, IR_HALT = 0x5F
 };

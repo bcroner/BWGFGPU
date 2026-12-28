@@ -30,9 +30,18 @@ module bwgf_shader_core (
 
     always_ff @(posedge clk) if (icache_we) icache[icache_waddr] <= icache_wdata;
 
-    typedef enum logic [2:0] { IDLE, FETCH, DECODE_EXEC, MEM_WAIT, WRITEBACK, HALTED } state_t;
+    typedef enum logic [3:0] {
+        IDLE, FETCH, DECODE_EXEC, MEM_WAIT,
+        TEX_RD00, TEX_WT00, TEX_RD10, TEX_WT10, TEX_RD01, TEX_WT01, TEX_RD11, TEX_WT11, TEX_BLEND,
+        WRITEBACK, HALTED
+    } state_t;
+
     state_t state;
     logic [9:0] pc; logic [63:0] ir; logic [127:0] alu_res; logic wb_en;
+    logic [17:0] tex_base;
+    logic [5:0]  tx0, ty0, tx1, ty1;
+    logic [7:0]  fx, fy;
+    logic [31:0] c00, c10, c01, c11;
 
     wire [7:0] op = ir[63:56], dst = ir[55:48], src0 = ir[47:40], src1 = ir[39:32];
     wire [31:0] imm32 = ir[31:0];
@@ -51,6 +60,17 @@ module bwgf_shader_core (
         automatic logic signed [63:0] p0 = $signed(a[31:0])*$signed(b[31:0]), p1 = $signed(a[63:32])*$signed(b[63:32]);
         automatic logic signed [63:0] p2 = $signed(a[95:64])*$signed(b[95:64]), p3 = $signed(a[127:96])*$signed(b[127:96]);
         vec_mul_q16 = {p3[47:16], p2[47:16], p1[47:16], p0[47:16]};
+    endfunction
+
+    function automatic logic [7:0] bilerp_ch(input logic [7:0] v00, input logic [7:0] v10,
+                                             input logic [7:0] v01, input logic [7:0] v11,
+                                             input logic [7:0] wx, input logic [7:0] wy);
+        automatic logic [15:0] ix = 16'd256 - {8'd0, wx};
+        automatic logic [15:0] iy = 16'd256 - {8'd0, wy};
+        automatic logic [15:0] top = ({8'd0, v00} * ix) + ({8'd0, v10} * {8'd0, wx});
+        automatic logic [15:0] bot = ({8'd0, v01} * ix) + ({8'd0, v11} * {8'd0, wx});
+        automatic logic [31:0] fin = ({16'd0, top} * {16'd0, iy}) + ({16'd0, bot} * {16'd0, wy});
+        return fin[23:16];
     endfunction
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -84,6 +104,15 @@ module bwgf_shader_core (
                         8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= 18'h04000 + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
+                        8'h43: begin // IR_TEX_SAMPLE: 64x64 RGBA8 bilinear lookup at L1 0xC000 + imm32
+                            automatic logic [31:0] u_q16 = vrf[src0][31:0];
+                            automatic logic [31:0] v_q16 = vrf[src0][63:32];
+                            tex_base <= 18'h0C000 + imm32[17:0];
+                            tx0 <= u_q16[21:16]; ty0 <= v_q16[21:16];
+                            tx1 <= u_q16[21:16] + 6'd1; ty1 <= v_q16[21:16] + 6'd1;
+                            fx  <= u_q16[15:8];  fy  <= v_q16[15:8];
+                            state <= TEX_RD00;
+                        end
                         8'h50: begin alu_res <= ($signed(vrf[src0][31:0]) < $signed(vrf[src1][31:0])) ? 128'hFFFFFFFF : 128'd0; wb_en <= 1; state <= WRITEBACK; end
                         8'h51: begin alu_res <= (vrf[imm32[7:0]][31:0] != 0) ? vrf[src0] : vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
                         8'h52: begin pc <= pc + imm32[9:0]; state <= FETCH; end
@@ -93,12 +122,26 @@ module bwgf_shader_core (
                         default: begin wave_fault <= 1; state <= HALTED; end
                     endcase
                 end
-                MEM_WAIT: begin
-                    if (sram_grant) begin
-                        sram_req <= 0;
-                        if (sram_we) begin sram_we <= 0; state <= FETCH; end
-                        else begin alu_res <= {64'd0, sram_rdata}; wb_en <= 1; state <= WRITEBACK; end
-                    end
+                MEM_WAIT: if (sram_grant) begin
+                    sram_req <= 0;
+                    if (sram_we) begin sram_we <= 0; state <= FETCH; end
+                    else begin alu_res <= {64'd0, sram_rdata}; wb_en <= 1; state <= WRITEBACK; end
+                end
+                TEX_RD00: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty0, tx0}; state <= TEX_WT00; end
+                TEX_WT00: if (sram_grant) begin sram_req <= 0; c00 <= sram_rdata[31:0]; state <= TEX_RD10; end
+                TEX_RD10: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty0, tx1}; state <= TEX_WT10; end
+                TEX_WT10: if (sram_grant) begin sram_req <= 0; c10 <= sram_rdata[31:0]; state <= TEX_RD01; end
+                TEX_RD01: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty1, tx0}; state <= TEX_WT01; end
+                TEX_WT01: if (sram_grant) begin sram_req <= 0; c01 <= sram_rdata[31:0]; state <= TEX_RD11; end
+                TEX_RD11: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty1, tx1}; state <= TEX_WT11; end
+                TEX_WT11: if (sram_grant) begin sram_req <= 0; c11 <= sram_rdata[31:0]; state <= TEX_BLEND; end
+                TEX_BLEND: begin
+                    automatic logic [7:0] r = bilerp_ch(c00[7:0],   c10[7:0],   c01[7:0],   c11[7:0],   fx, fy);
+                    automatic logic [7:0] g = bilerp_ch(c00[15:8],  c10[15:8],  c01[15:8],  c11[15:8],  fx, fy);
+                    automatic logic [7:0] b = bilerp_ch(c00[23:16], c10[23:16], c01[23:16], c11[23:16], fx, fy);
+                    automatic logic [7:0] a = bilerp_ch(c00[31:24], c10[31:24], c01[31:24], c11[31:24], fx, fy);
+                    alu_res <= {96'd0, a, b, g, r};
+                    wb_en <= 1; state <= WRITEBACK;
                 end
                 WRITEBACK: begin if (wb_en && dst != 8'd255) vrf[dst] <= alu_res; state <= FETCH; end
                 HALTED:    begin wave_done <= 1; state <= IDLE; end

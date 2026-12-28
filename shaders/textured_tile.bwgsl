@@ -1,0 +1,3 @@
+TEX_SAMPLE FragColor, UV, 0
+EMIT
+HALT
