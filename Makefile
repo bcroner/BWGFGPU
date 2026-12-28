@@ -22,3 +22,7 @@ omnibus:
 	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
 		--top-module bwgfgpu_top $(RTL_SRCS) sw/omnibus_bwgfgpu_bridge.cpp
 	./obj_dir/Vbwgfgpu_top
+
+asm:
+	c++ -std=c++20 -O2 -Wall -Wextra tools/bwgsl_asm.cpp -o obj_dir/bwgsl_asm
+	./obj_dir/bwgsl_asm shaders/ddg_curvature.bwgsl obj_dir/ddg_curvature.bwgir

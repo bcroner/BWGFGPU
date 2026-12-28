@@ -1,0 +1,8 @@
+; BWGFGPU Discrete Differential Geometry Shader
+; Evaluates vertex 0 Gaussian curvature (angle defect), scales by 0.5, and emits to FragColor
+MOV v0, 0
+DDG_GAUSS_K v1, v0
+MOV v2, 0.5f
+FMUL FragColor, v1, v2
+EMIT
+HALT
