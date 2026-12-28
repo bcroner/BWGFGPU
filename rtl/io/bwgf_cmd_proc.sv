@@ -9,7 +9,7 @@ module bwgf_cmd_proc (
     output logic rt_start, output logic [15:0] rt_width, output logic [15:0] rt_height, output logic [31:0] rt_max_bounces, input logic rt_done, input logic [31:0] rt_ray_counter,
     output logic rast_start, output logic [31:0] rast_vert_count, output logic [31:0] rast_inst_count, input logic rast_done,
     output logic icache_we, output logic [9:0] icache_waddr, output logic [63:0] icache_wdata,
-    output logic wave_start, output logic [9:0] wave_entry_pc, input logic wave_done, input logic wave_fault, input logic [31:0] wave_out_lo,
+    output logic wave_start, output logic [9:0] wave_entry_pc, output logic [3:0] wave_count, input logic [7:0] active_cores, input logic wave_done, input logic wave_fault, input logic [31:0] wave_out_lo,
     output logic [63:0] fb_base_addr, output logic [15:0] fb_width, output logic [15:0] fb_height
 );
     logic [31:0] gpu_ctrl, irq_status, irq_mask, ring_size, ring_head, ring_tail, fence_value, perf_cycles;
@@ -35,7 +35,7 @@ module bwgf_cmd_proc (
             12'h020: mmio_rdata = ring_base[31:0]; 12'h024: mmio_rdata = ring_base[63:32]; 12'h028: mmio_rdata = ring_size;
             12'h02C: mmio_rdata = ring_head; 12'h030: mmio_rdata = ring_tail; 12'h040: mmio_rdata = fence_value;
             12'h050: mmio_rdata = fb_base_addr[31:0]; 12'h054: mmio_rdata = fb_base_addr[63:32]; 12'h058: mmio_rdata = {fb_height, fb_width};
-            12'h070: mmio_rdata = perf_cycles; 12'h074: mmio_rdata = rt_ray_counter; 12'h078: mmio_rdata = wave_out_lo;
+            12'h070: mmio_rdata = perf_cycles; 12'h074: mmio_rdata = rt_ray_counter; 12'h078: mmio_rdata = wave_out_lo; 12'h07C: mmio_rdata = {24'd0, active_cores};
             default: mmio_rdata = 32'd0;
         endcase
     end
@@ -71,7 +71,7 @@ module bwgf_cmd_proc (
                     8'h05: begin ddg_mode <= cmd_flags; ddg_count <= cmd_imm32; ddg_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h06: begin rast_vert_count <= cmd_pay0[31:0]; rast_inst_count <= cmd_pay1[31:0]; rast_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h07: begin rt_width <= cmd_pay0[15:0]; rt_height <= cmd_pay0[31:16]; rt_max_bounces <= cmd_pay1[31:0]; rt_start <= 1; state <= ST_WAIT_UNIT; end
-                    8'h08: begin wave_entry_pc <= cmd_imm32[9:0]; wave_start <= 1; state <= ST_WAIT_UNIT; end
+                    8'h08: begin wave_entry_pc <= cmd_imm32[9:0]; wave_count <= cmd_flags[3:0]; wave_start <= 1; state <= ST_WAIT_UNIT; end
                     default: begin irq_status[2] <= 1; state <= ST_IDLE; end
                 endcase
                 ST_LOAD_SHD_REQ: if (shd_words_rem == 0) state <= ST_IDLE; else begin dma_rd_req <= 1; dma_rd_addr <= shd_dma_addr; state <= ST_LOAD_SHD_WAIT; end

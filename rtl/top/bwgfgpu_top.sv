@@ -11,7 +11,7 @@ module bwgfgpu_top (
     logic [23:0] igdc_comp_len; logic [15:0] ddg_mode, rt_width, rt_height, fb_width, fb_height;
     logic cmd_dma_req, igdc_dma_req, cmd_dma_valid, igdc_dma_valid, dma_grant_igdc, rt_fb_req, rast_fb_req;
     logic icache_we, wave_start, wave_done, wave_fault, shd_sram_req, shd_sram_we;
-    logic [9:0] icache_waddr, wave_entry_pc; logic [63:0] icache_wdata, shd_sram_wdata; logic [17:0] shd_sram_addr; logic [127:0] wave_out_v254;
+    logic [9:0] icache_waddr, wave_entry_pc; logic [3:0] wave_count; logic [7:0] active_cores; logic [63:0] icache_wdata, shd_sram_wdata; logic [17:0] shd_sram_addr; logic [127:0] wave_out_v254;
 
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) dma_grant_igdc <= 0; else if (igdc_dma_req) dma_grant_igdc <= 1; else if (cmd_dma_req) dma_grant_igdc <= 0;
@@ -39,13 +39,13 @@ module bwgfgpu_top (
         .rt_start(rt_start), .rt_width(rt_width), .rt_height(rt_height), .rt_max_bounces(rt_max_bounces), .rt_done(rt_done), .rt_ray_counter(rt_ray_counter),
         .rast_start(rast_start), .rast_vert_count(rast_vert_count), .rast_inst_count(rast_inst_count), .rast_done(rast_done),
         .icache_we(icache_we), .icache_waddr(icache_waddr), .icache_wdata(icache_wdata),
-        .wave_start(wave_start), .wave_entry_pc(wave_entry_pc), .wave_done(wave_done), .wave_fault(wave_fault), .wave_out_lo(wave_out_v254[31:0]),
+        .wave_start(wave_start), .wave_entry_pc(wave_entry_pc), .wave_count(wave_count), .active_cores(active_cores), .wave_done(wave_done), .wave_fault(wave_fault), .wave_out_lo(wave_out_v254[31:0]),
         .fb_base_addr(fb_base_addr), .fb_width(fb_width), .fb_height(fb_height)
     );
-    bwgf_shader_core u_shader (
+    bwgf_wavefront_sched #(.NUM_CORES(8)) u_wave_sched (
         .clk(clk), .rst_n(rst_n), .icache_we(icache_we), .icache_waddr(icache_waddr), .icache_wdata(icache_wdata),
-        .wave_start(wave_start), .entry_pc(wave_entry_pc), .init_v250(128'd0), .init_v251(128'd0), .init_v252(128'd0),
-        .wave_done(wave_done), .wave_fault(wave_fault), .out_v254(wave_out_v254),
+        .dispatch_start(wave_start), .entry_pc(wave_entry_pc), .wave_count(wave_count),
+        .all_done(wave_done), .any_fault(wave_fault), .active_mask(active_cores), .core0_v254(wave_out_v254),
         .sram_req(shd_sram_req), .sram_we(shd_sram_we), .sram_addr(shd_sram_addr), .sram_wdata(shd_sram_wdata), .sram_rdata(l1_sram_rdata)
     );
     igdc_dma_decoder u_igdc (

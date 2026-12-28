@@ -5,7 +5,7 @@ RTL_SRCS := rtl/top/bwgfgpu_top.sv \
             rtl/ddg/ddg_core.sv \
             rtl/rt/bvh_rt_unit.sv \
             rtl/raster/tile_rasterizer.sv \
-            rtl/shader/bwgf_shader_core.sv
+            rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv
 
 sim:
 	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN \
@@ -13,7 +13,7 @@ sim:
 	./obj_dir/Vbwgfgpu_top
 
 lint_shader:
-	$(VERILATOR) --lint-only -Wall -Wno-UNUSED rtl/shader/bwgf_shader_core.sv
+	$(VERILATOR) --lint-only -Wall -Wno-UNUSED rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv
 
 clean:
 	rm -rf obj_dir bwgfgpu_out.ppm
