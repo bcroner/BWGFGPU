@@ -14,8 +14,10 @@ module bwgfgpu_top (
     logic [9:0] icache_waddr, wave_entry_pc; logic [3:0] wave_count; logic [7:0] active_cores; logic [63:0] icache_wdata, shd_sram_wdata; logic [17:0] shd_sram_addr; logic [127:0] wave_out_v254; logic tile_disp_req, tile_disp_done, shd_bound; logic [15:0] tile_base_x, tile_base_y; logic [31:0] tile_lane_rgba [0:7];
     always_ff @(posedge clk or negedge rst_n) if (!rst_n) shd_bound <= 0; else if (icache_we) shd_bound <= 1;
 
+    logic igdc_active;
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) dma_grant_igdc <= 0; else if (igdc_dma_req) dma_grant_igdc <= 1; else if (cmd_dma_req) dma_grant_igdc <= 0;
+        if (!rst_n) igdc_active <= 0; else if (igdc_start) igdc_active <= 1; else if (igdc_done) igdc_active <= 0;
+    assign dma_grant_igdc = igdc_start || igdc_active;
 
     assign dma_rd_req = igdc_dma_req | cmd_dma_req; assign dma_rd_addr = igdc_dma_req ? igdc_dma_addr : cmd_dma_addr;
     assign igdc_dma_valid = dma_rd_valid && dma_grant_igdc; assign cmd_dma_valid = dma_rd_valid && !dma_grant_igdc;
@@ -29,6 +31,7 @@ module bwgfgpu_top (
         if (igdc_sram_we) l1_sram[igdc_sram_waddr[16:0]] <= igdc_sram_wdata;
         else if (ddg_sram_we) l1_sram[ddg_sram_waddr[16:0]] <= ddg_sram_wdata;
         else if (shd_sram_we) l1_sram[shd_sram_addr[16:0]] <= shd_sram_wdata;
+        else if (rast_sram_we) l1_sram[rast_sram_raddr[16:0]] <= rast_sram_wdata;
         l1_sram_rdata <= l1_sram[active_raddr[16:0]];
     end
 
