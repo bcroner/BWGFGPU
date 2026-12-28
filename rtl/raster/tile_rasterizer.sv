@@ -266,11 +266,15 @@ module tile_rasterizer (
                 S_READ: begin sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h1C000 + cur_pidx[17:0]; state <= S_LATCH; end
                 S_LATCH: state <= S_WAIT;
                 S_WAIT: begin
-                    // Modulate receiver geometry (frag_z >= 0x3000) with ray-traced shadow mask (42% sky ambient)
-                    if (sram_rdata[0] && (frag_z >= 16'h3000)) begin
-                        automatic logic [15:0] sr = {8'd0, final_rgba[7:0]}   * 16'd108;
-                        automatic logic [15:0] sg = {8'd0, final_rgba[15:8]}  * 16'd114;
-                        automatic logic [15:0] sb = {8'd0, final_rgba[23:16]} * 16'd132;
+                    // Modulate receiver geometry (frag_z >= 0x3000) with 5-level dual-light soft penumbra (0..4 hits)
+                    automatic logic [2:0] sh_cnt = sram_rdata[2:0];
+                    if ((sh_cnt != 3'd0) && (frag_z >= 16'h3000)) begin
+                        automatic logic [15:0] kr = (sh_cnt == 3'd1) ? 16'd216 : (sh_cnt == 3'd2) ? 16'd178 : (sh_cnt == 3'd3) ? 16'd142 : 16'd104;
+                        automatic logic [15:0] kg = (sh_cnt == 3'd1) ? 16'd218 : (sh_cnt == 3'd2) ? 16'd182 : (sh_cnt == 3'd3) ? 16'd148 : 16'd112;
+                        automatic logic [15:0] kb = (sh_cnt == 3'd1) ? 16'd224 : (sh_cnt == 3'd2) ? 16'd194 : (sh_cnt == 3'd3) ? 16'd164 : 16'd134;
+                        automatic logic [15:0] sr = {8'd0, final_rgba[7:0]}   * kr;
+                        automatic logic [15:0] sg = {8'd0, final_rgba[15:8]}  * kg;
+                        automatic logic [15:0] sb = {8'd0, final_rgba[23:16]} * kb;
                         final_rgba <= {final_rgba[31:24], sb[15:8], sg[15:8], sr[15:8]};
                     end
                     state <= ROP_BLEND_WRITE;

@@ -42,6 +42,7 @@ module bvh_rt_unit (
     logic [15:0] px, py, tri_idx, tri_end, total_tris;
     logic [2:0]  rd_word;
     logic [3:0]  bounce_idx;
+    logic [2:0]  shadow_sample, shadow_hits;
     logic        hit_any, shadow_mode, bvh_enabled;
 
     // 32-entry hardware BVH traversal stack
@@ -100,7 +101,7 @@ module bvh_rt_unit (
             sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
             fb_wr_req <= 0; fb_wr_addr <= 0; fb_wr_data <= 0;
             px <= 0; py <= 0; tri_idx <= 0; tri_end <= 0; total_tris <= 0; rd_word <= 0;
-            bounce_idx <= 0; hit_any <= 0; shadow_mode <= 0; bvh_enabled <= 0; bvh_sp <= 0;
+            bounce_idx <= 0; shadow_sample <= 0; shadow_hits <= 0; hit_any <= 0; shadow_mode <= 0; bvh_enabled <= 0; bvh_sp <= 0;
             accum_r <= 0; accum_g <= 0; accum_b <= 0; hit_rgba <= 0;
         end else begin
             done <= 0; sram_req <= 0; sram_we <= 0; fb_wr_req <= 0;
@@ -113,21 +114,23 @@ module bvh_rt_unit (
                 end
 
                 RAY_GEN: begin
-                    bounce_idx   <= 4'd0;
-                    accum_r      <= 12'd0;
-                    accum_g      <= 12'd0;
-                    accum_b      <= 12'd0;
-                    hit_any      <= 1'b0;
-                    bvh_stack[0] <= 8'd0;
-                    bvh_sp       <= 6'd1;
-                    ray_counter  <= ray_counter + 32'd1;
+                    bounce_idx    <= 4'd0;
+                    shadow_sample <= 3'd0;
+                    shadow_hits   <= 3'd0;
+                    accum_r       <= 12'd0;
+                    accum_g       <= 12'd0;
+                    accum_b       <= 12'd0;
+                    hit_any       <= 1'b0;
+                    bvh_stack[0]  <= 8'd0;
+                    bvh_sp        <= 6'd1;
+                    ray_counter   <= ray_counter + 32'd1;
 
                     if (shadow_mode) begin
                         ox <= 64'({48'd0, px});
                         oy <= 64'({48'd0, py});
                         oz <= 64'sd20480;
-                        dx <= -64'sd10;
-                        dy <= -64'sd14;
+                        dx <= -64'sd14;
+                        dy <= -64'sd18;
                         dz <= -64'sd16384;
                     end else begin
                         ox <= 64'({48'd0, px});
@@ -142,7 +145,29 @@ module bvh_rt_unit (
 
                 BVH_POP: begin
                     if (bvh_sp == 6'd0) begin
-                        state <= shadow_mode ? WRITE_OUT : BOUNCE_STEP;
+                        if (shadow_mode) begin
+                            if (shadow_sample < 3'd3) begin
+                                automatic logic [2:0] nxt = shadow_sample + 3'd1;
+                                shadow_sample <= nxt;
+                                hit_any       <= 1'b0;
+                                bvh_stack[0]  <= 8'd0;
+                                bvh_sp        <= 6'd1;
+                                ray_counter   <= ray_counter + 32'd1;
+                                ox            <= 64'({48'd0, px});
+                                oy            <= 64'({48'd0, py});
+                                oz            <= 64'sd20480;
+                                dz            <= -64'sd16384;
+                                case (nxt)
+                                    3'd1: begin dx <= -64'sd6;  dy <= -64'sd10; end // Key light soft penumbra sample 2
+                                    3'd2: begin dx <=  64'sd9;  dy <= -64'sd13; end // Fill cool light sample 1
+                                    default: begin dx <= 64'sd15; dy <= -64'sd7; end // Fill cool light soft penumbra sample 2
+                                endcase
+                            end else begin
+                                state <= WRITE_OUT;
+                            end
+                        end else begin
+                            state <= BOUNCE_STEP;
+                        end
                     end else begin
                         cur_node <= bvh_stack[5'(bvh_sp - 6'd1)];
                         bvh_sp   <= bvh_sp - 6'd1;
@@ -243,7 +268,13 @@ module bvh_rt_unit (
                     if (tri_hit) begin
                         hit_any  <= 1'b1;
                         hit_rgba <= avg3_rgba(vcol[0], vcol[1], vcol[2]);
-                        state    <= shadow_mode ? WRITE_OUT : BOUNCE_STEP;
+                        if (shadow_mode) begin
+                            shadow_hits <= shadow_hits + 3'd1;
+                            bvh_sp      <= 6'd0;
+                            state       <= BVH_POP;
+                        end else begin
+                            state <= BOUNCE_STEP;
+                        end
                     end else if (tri_idx + 16'd1 >= tri_end) begin
                         state <= BVH_POP;
                     end else begin
@@ -292,7 +323,7 @@ module bvh_rt_unit (
                         sram_req   <= 1'b1;
                         sram_we    <= 1'b1;
                         sram_addr  <= 18'h1C000 + pidx[17:0];
-                        sram_wdata <= {63'd0, hit_any};
+                        sram_wdata <= {61'd0, shadow_hits};
                         state      <= NEXT_PIXEL;
                     end else if (fb_wr_ready) begin
                         sram_req   <= 1'b1;
