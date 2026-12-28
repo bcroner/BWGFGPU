@@ -45,7 +45,7 @@ enum class IrOpcode : uint8_t {
     IR_NOP         = 0x00, IR_MOV         = 0x01, IR_FADD        = 0x02,
     IR_FSUB        = 0x03, IR_FMUL        = 0x04, IR_FFMA        = 0x05,
     IR_DOT3        = 0x08, IR_DDG_GAUSS_K = 0x24, IR_DDG_MEAN_H  = 0x25,
-    IR_L1_LD4      = 0x40, IR_L1_ST4      = 0x41, IR_TEX_SAMPLE  = 0x43, IR_REFL_BLEND = 0x44, IR_CMP_LT      = 0x50,
+    IR_L1_LD4      = 0x40, IR_L1_ST4      = 0x41, IR_TEX_SAMPLE  = 0x43, IR_REFL_BLEND = 0x44, IR_PBR_GGX = 0x45, IR_CMP_LT      = 0x50,
     IR_SEL         = 0x51, IR_JMP         = 0x52, IR_BR_NZ       = 0x53,
     IR_EMIT        = 0x55, IR_HALT        = 0x5F
 };
@@ -137,8 +137,10 @@ inline std::vector<uint64_t> assemble_bwgsl(const std::string& source) {
         if      (op == "NOP")         code.push_back(encode_ir(IrOpcode::IR_NOP, 0, 0, 0, 0));
         else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
         else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
+        else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
         else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
         else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
+        else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
         else if (op == "HALT")        code.push_back(encode_ir(IrOpcode::IR_HALT, 0, 0, 0, 0));
         else if (op == "EMIT")        code.push_back(encode_ir(IrOpcode::IR_EMIT, 0, 0, 0, 0));
         else if (op == "MOV") {

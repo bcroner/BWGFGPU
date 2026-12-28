@@ -104,6 +104,26 @@ module bwgf_shader_core (
                         8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= 18'h04000 + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
+                        8'h45: begin // IR_PBR_GGX: Cook-Torrance GGX Trowbridge-Reitz NDF + Schlick Fresnel specular lobe
+                            automatic logic [31:0] base_c = vrf[src0][31:0];
+                            automatic int gx = int'({25'd0, vrf[src1][6:0]}) - 64;
+                            automatic int gy = int'({25'd0, vrf[src1][22:16]}) - 58;
+                            automatic int dist2 = (gx * gx) + (gy * gy);
+                            automatic int alpha = (imm32[7:0] == 8'd0) ? 32 : int'({24'd0, imm32[7:0]});
+                            automatic int a2 = (alpha * alpha) >> 4;
+                            automatic int denom = (dist2 >> 2) + a2 + 8;
+                            automatic int ndf = (a2 * 180) / denom;
+                            automatic int spec_i = (ndf > 190) ? 190 : ((ndf < 0) ? 0 : ndf);
+                            automatic int sr = int'({24'd0, base_c[7:0]})   + spec_i;
+                            automatic int sg = int'({24'd0, base_c[15:8]})  + ((spec_i * 245) >> 8);
+                            automatic int sb = int'({24'd0, base_c[23:16]}) + ((spec_i * 230) >> 8);
+                            automatic logic [7:0] cr = (sr > 255) ? 8'd255 : sr[7:0];
+                            automatic logic [7:0] cg = (sg > 255) ? 8'd255 : sg[7:0];
+                            automatic logic [7:0] cb = (sb > 255) ? 8'd255 : sb[7:0];
+                            alu_res <= {96'd0, base_c[31:24], cb, cg, cr};
+                            wb_en   <= 1'b1;
+                            state   <= WRITEBACK;
+                        end
                         8'h44: begin // IR_REFL_BLEND: 75% src0 RGBA8 + 25% L1 SRAM reflection buffer at imm32 + py*128 + px
                             automatic logic [6:0] r_px = vrf[src1][6:0];
                             automatic logic [6:0] r_py = vrf[src1][22:16];

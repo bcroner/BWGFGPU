@@ -70,6 +70,34 @@ module tile_rasterizer (
         return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
     endfunction
 
+    function automatic logic [2:0] msaa4x_rgss_cov(
+        input logic signed [31:0] ax, input logic signed [31:0] ay,
+        input logic signed [31:0] bx, input logic signed [31:0] by,
+        input logic signed [31:0] cx, input logic signed [31:0] cy,
+        input logic signed [31:0] px, input logic signed [31:0] py,
+        input logic signed [31:0] a2
+    );
+        automatic logic signed [31:0] bx4 = (px <<< 2) + 32'sd2;
+        automatic logic signed [31:0] by4 = (py <<< 2) + 32'sd2;
+        automatic logic signed [31:0] ax4 = ax <<< 2, ay4 = ay <<< 2;
+        automatic logic signed [31:0] vx4 = bx <<< 2, vy4 = by <<< 2;
+        automatic logic signed [31:0] cx4 = cx <<< 2, cy4 = cy <<< 2;
+        automatic logic [2:0] cnt = 3'd0;
+        automatic int ox[0:3] = '{-1,  3, -3,  1};
+        automatic int oy[0:3] = '{-3, -1,  1,  3};
+        for (int k = 0; k < 4; k++) begin
+            automatic logic signed [31:0] sx = bx4 + ox[k];
+            automatic logic signed [31:0] sy = by4 + oy[k];
+            automatic logic signed [31:0] e0 = edge_fn(vx4, vy4, cx4, cy4, sx, sy);
+            automatic logic signed [31:0] e1 = edge_fn(cx4, cy4, ax4, ay4, sx, sy);
+            automatic logic signed [31:0] e2 = edge_fn(ax4, ay4, vx4, vy4, sx, sy);
+            if (((a2 > 0) && (e0 >= 0) && (e1 >= 0) && (e2 >= 0)) ||
+                ((a2 < 0) && (e0 <= 0) && (e1 <= 0) && (e2 <= 0)))
+                cnt = cnt + 3'd1;
+        end
+        return cnt;
+    endfunction
+
     function automatic logic [7:0] persp_interp_u8(input logic signed [63:0] w0, input logic signed [63:0] w1,
                                                    input logic signed [63:0] w2, input logic signed [63:0] wsum,
                                                    input logic [7:0] c0, input logic [7:0] c1, input logic [7:0] c2);
@@ -157,9 +185,10 @@ module tile_rasterizer (
                         automatic logic signed [31:0] e0 = edge_fn(vx[1], vy[1], vx[2], vy[2], px, py);
                         automatic logic signed [31:0] e1 = edge_fn(vx[2], vy[2], vx[0], vy[0], px, py);
                         automatic logic signed [31:0] e2 = edge_fn(vx[0], vy[0], vx[1], vy[1], px, py);
-                        automatic logic hit = (px < int'(fb_width)) && (py < int'(fb_height)) &&
-                                              (((area2 > 0) && (e0 >= 0) && (e1 >= 0) && (e2 >= 0)) ||
-                                               ((area2 < 0) && (e0 <= 0) && (e1 <= 0) && (e2 <= 0)));
+                        automatic logic [2:0] scov = ((px >= 0) && (py >= 0) && (px < int'(fb_width)) && (py < int'(fb_height)))
+                                                     ? msaa4x_rgss_cov(vx[0], vy[0], vx[1], vy[1], vx[2], vy[2], px, py, area2)
+                                                     : 3'd0;
+                        automatic logic hit = (scov != 3'd0);
                         cov[i] = hit;
                         if (hit) begin
                             automatic logic signed [63:0] z_interp = ((64'(e0) * 64'(vz[0])) + (64'(e1) * 64'(vz[1])) + (64'(e2) * 64'(vz[2]))) / 64'(area2);
@@ -174,7 +203,9 @@ module tile_rasterizer (
                             automatic logic [7:0] ir = persp_interp_u8(w0, w1, w2, wsum, vcol[0][7:0],   vcol[1][7:0],   vcol[2][7:0]);
                             automatic logic [7:0] ig = persp_interp_u8(w0, w1, w2, wsum, vcol[0][15:8],  vcol[1][15:8],  vcol[2][15:8]);
                             automatic logic [7:0] ib = persp_interp_u8(w0, w1, w2, wsum, vcol[0][23:16], vcol[1][23:16], vcol[2][23:16]);
-                            automatic logic [7:0] ia = persp_interp_u8(w0, w1, w2, wsum, vcol[0][31:24], vcol[1][31:24], vcol[2][31:24]);
+                            automatic logic [7:0] ia_raw = persp_interp_u8(w0, w1, w2, wsum, vcol[0][31:24], vcol[1][31:24], vcol[2][31:24]);
+                            automatic logic [10:0] ia_msaa = ({3'd0, ia_raw} * {8'd0, scov}) >> 2;
+                            automatic logic [7:0] ia = ia_msaa[7:0];
                             lane_z[i]         <= z_interp[15:0];
                             lane_col[i]       <= {ia, ib, ig, ir};
                             tile_lane_uv[i]   <= {v_q16[31:0], u_q16[31:0]};

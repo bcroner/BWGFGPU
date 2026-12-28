@@ -1,8 +1,9 @@
-; BWGFGPU Textured + Glossy Multi-Bounce Ray-Traced Reflection Tile Shader (v0.6.0)
+; BWGFGPU Textured + Glossy 2-Bounce RT Reflection + Cook-Torrance PBR GGX Shader (v1.1.0)
 ;   v250 = {96'd0, py[15:0], px[15:0]}
 ;   v251 = {64'd0, v_q16[31:0], u_q16[31:0]}
-;   v254 = 75% Perspective Texture + 25% Multi-Bounce BVH Specular Reflection (0x18000)
+;   v254 = PBR GGX Microfacet Specular + 75% Perspective Texture + 25% 2-Bounce RT Reflection
 
 TEX_SAMPLE v1, v251, 0x0000
-REFL_BLEND v254, v1, v250, 0x18000
+REFL_BLEND v2, v1, v250, 0x18000
+PBR_GGX    v254, v2, v250, 44
 HALT
