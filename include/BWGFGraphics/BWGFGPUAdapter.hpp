@@ -212,6 +212,15 @@ public:
         uint16_t u, v;
         uint32_t abgr;
     };
+    void enqueue_ddg_tessellate(uint32_t coarse_tri_count, uint32_t refined_vbo_byte_offset = 0x04000, uint32_t refined_tri_count = 0) {
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_DDG_CURVATURE, 1, 0x0002, 0));
+        cmd_.push_back(coarse_tri_count);
+        if (refined_tri_count > 0) {
+            cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
+            cmd_.push_back(refined_vbo_byte_offset >> 3);
+            cmd_.push_back(refined_tri_count);
+        }
+    }
     void enqueue_bind_mesh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
         std::vector<uint64_t> vbo_words;
         vbo_words.reserve(verts.size() * 2);

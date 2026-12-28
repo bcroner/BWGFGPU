@@ -54,18 +54,20 @@ int main(int argc, char** argv) {
     }
     gpu.enqueue_igdc_asset(tex_words, 0x60000);
 
-    // 2. Bind 3D Gouraud RGB Shadow-Caster Triangle VBO (byte 0x1000) & trace 16,384 Moller-Trumbore shadow rays
-    std::vector<BWGFGPUAdapter::Vertex> caster_tri = {
-        {18, 28, 0x1800, 0, 0, 0xFF2020FF}, {110, 64, 0x2600, 0, 0, 0xFF20FF20}, {18, 106, 0x1800, 0, 0, 0xFFFF4020}
-    };
-    gpu.enqueue_bind_mesh(caster_tri, 0x1000);
+    // 2. Bind 1 coarse 3D triangle (byte 0x1000) -> Hardware DDG tessellates into 4 displaced sub-triangles at byte 0x04000!
+    gpu.enqueue_bind_mesh({
+        {18, 28, 0x1C00, 0, 0, 0xFF2020FF}, {110, 64, 0x2800, 0, 0, 0xFF20FF20}, {18, 106, 0x1C00, 0, 0, 0xFFFF4020}
+    }, 0x1000);
+    gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
+
+    // 3. Trace 16,384 3D Moller-Trumbore shadow rays against the DDG-refined 4-triangle mesh!
     gpu.enqueue_raytrace_pass(0);
 
     std::ifstream ifs("shaders/textured_tile.bwgsl");
     std::ostringstream ss; ss << ifs.rdbuf();
     if (!gpu.enqueue_bwgsl_shader(ss.str(), 0)) return 2;
 
-    // 3. Pass 1: Perspective-tilted textured floor receiving exact polygonal Moller-Trumbore ray-traced shadows
+    // 4. Pass 1: Perspective-tilted textured floor receiving ray-traced shadows
     constexpr uint16_t UV_MAX = 63 << 8;
     gpu.enqueue_bind_mesh({
         {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {96, 16, 0x7800, UV_MAX, 0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF},
@@ -73,19 +75,19 @@ int main(int argc, char** argv) {
     }, 0x0000);
     gpu.enqueue_raster_draw(6, 1);
 
-    // 4. Pass 2: Floating Gouraud-shaded RGB triangle caster
-    gpu.enqueue_bind_mesh(caster_tri, 0x1000);
-    gpu.enqueue_raster_draw(3, 2);
+    // 5. Pass 2: Rasterize the DDG-tessellated & curvature-displaced 4-triangle Gouraud mesh (at byte 0x04000)
+    gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
+    gpu.enqueue_raster_draw(12, 2);
 
-    // 5. Pass 3: Translucent gold HUD triangle blended with hardware SRC_ALPHA (alpha = 0x80, Z = 0x1000)
+    // 6. Pass 3: Translucent gold HUD triangle blended with hardware SRC_ALPHA (alpha = 0x80, Z = 0x1000)
     gpu.enqueue_bind_mesh({
         {16, 44, 0x1000, 0, 0, 0x8028DCFF}, {112, 44, 0x1000, 0, 0, 0x8028DCFF}, {64, 96, 0x1000, 0, 0, 0x8028DCFF}
     }, 0x2000);
     gpu.enqueue_raster_draw(3, 3);
 
     std::vector<uint32_t> fb;
-    RenderTelemetry stats = gpu.flush_and_present(fb, 16'000'000);
-    std::printf("[BWGFGPU 3D Moller-Trumbore Shadows + Perspective UV + Alpha Blend] Fence=%u | Rays=%u | Cycles=%u\n",
+    RenderTelemetry stats = gpu.flush_and_present(fb, 18'000'000);
+    std::printf("[BWGFGPU DDG Adaptive Tessellation + 3D Moller-Trumbore + Perspective UV] Fence=%u | Rays=%u | Cycles=%u\n",
                 stats.completed_fence, stats.rays_intersected, stats.core_cycles);
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");
