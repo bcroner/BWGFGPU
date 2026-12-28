@@ -55,11 +55,15 @@ int main(int argc, char** argv) {
     std::ifstream ifs("shaders/textured_tile.bwgsl");
     std::ostringstream ss; ss << ifs.rdbuf();
     if (!gpu.enqueue_bwgsl_shader(ss.str(), 0)) return 2;
-    gpu.enqueue_raster_draw(3, 1);
+
+    // Multi-layer depth-occlusion & alpha-blending test:
+    gpu.enqueue_raster_draw(3, 1); // Pass 1: 8-core bilinear textured background (Z = 0x5000..0x5800)
+    gpu.enqueue_raster_draw(3, 2); // Pass 2: Sloped crimson diamond (Z-culled on right side!)
+    gpu.enqueue_raster_draw(3, 3); // Pass 3: 50% SRC_ALPHA gold translucent HUD overlay (Z = 0x1000)
 
     std::vector<uint32_t> fb;
-    RenderTelemetry stats = gpu.flush_and_present(fb);
-    std::printf("[BWGFGraphics -> BWGFGPU 8-Core TEX_SAMPLE] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
+    RenderTelemetry stats = gpu.flush_and_present(fb, 4'000'000);
+    std::printf("[BWGFGPU 3-Layer Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");
     fprintf(fp, "P6\n%u %u\n255\n", W, H);
