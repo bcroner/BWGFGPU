@@ -90,22 +90,22 @@ module bwgf_wavefront_sched #(
                 .icache_we     (icache_we),
                 .icache_waddr  (icache_waddr),
                 .icache_wdata  (icache_wdata),
-                .start         (core_start[g]),
+                .wave_start    (core_start[g]),
                 .entry_pc      (latched_pc),
+                .init_v250     ({96'd0, tile_base_y, lane_x}),
                 .init_v251     (init_uv),
                 .init_v252     (init_vc),
-                .done          (core_done[g]),
-                .fault         (core_fault[g]),
+                .wave_done     (core_done[g]),
+                .wave_fault    (core_fault[g]),
                 .sram_req      (core_sram_req[g]),
                 .sram_we       (core_sram_we[g]),
                 .sram_addr     (core_sram_addr[g]),
                 .sram_wdata    (core_sram_wdata[g]),
                 .sram_grant    (core_sram_grant[g]),
                 .sram_rdata    (sram_rdata),
-                .out_v254      (core_out_v254[g]),
-                .out_v255      (core_out_v255[g])
+                .out_v254      (core_out_v254[g])
             );
-            assign tile_lane_rgba[g] = core_out_v255[g][31:0];
+            assign tile_lane_rgba[g] = core_out_v254[g][31:0];
         end
     endgenerate
 
