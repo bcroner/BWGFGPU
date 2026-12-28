@@ -40,7 +40,6 @@ int main(int argc, char** argv) {
     BWGFGPUAdapter gpu(bus);
     if (!gpu.initialize(W, H)) return 1;
 
-    // 1. Stream 64x64 RGBA8 procedural checkerboard texture into L1 SRAM word 0x0C000 (byte 0x60000)
     std::vector<uint64_t> tex_words;
     tex_words.reserve(4096);
     for (uint32_t y = 0; y < 64; ++y) {
@@ -53,21 +52,21 @@ int main(int argc, char** argv) {
         }
     }
     gpu.enqueue_igdc_asset(tex_words, 0x60000);
-
-    // 2. Bind 1 coarse 3D triangle (byte 0x1000) -> Hardware DDG tessellates into 4 displaced sub-triangles at byte 0x04000!
     gpu.enqueue_bind_mesh({
         {18, 28, 0x1C00, 0, 0, 0xFF2020FF}, {110, 64, 0x2800, 0, 0, 0xFF20FF20}, {18, 106, 0x1C00, 0, 0, 0xFFFF4020}
     }, 0x1000);
     gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
 
-    // 3. Trace 16,384 3D Moller-Trumbore shadow rays against the DDG-refined 4-triangle mesh!
+    // Multi-bounce specular reflection pass (max_bounces = 2) -> traces primary + reflected rays (>16384 rays)
+    gpu.enqueue_raytrace_pass(2);
+
+    // Hybrid shadow mask pass (max_bounces = 0) -> populates L1 SRAM 0x18000 for ROP shadow modulation
     gpu.enqueue_raytrace_pass(0);
 
     std::ifstream ifs("shaders/textured_tile.bwgsl");
     std::ostringstream ss; ss << ifs.rdbuf();
     if (!gpu.enqueue_bwgsl_shader(ss.str(), 0)) return 2;
 
-    // 4. Pass 1: Perspective-tilted textured floor receiving ray-traced shadows
     constexpr uint16_t UV_MAX = 63 << 8;
     gpu.enqueue_bind_mesh({
         {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {96, 16, 0x7800, UV_MAX, 0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF},
@@ -75,19 +74,17 @@ int main(int argc, char** argv) {
     }, 0x0000);
     gpu.enqueue_raster_draw(6, 1);
 
-    // 5. Pass 2: Rasterize the DDG-tessellated & curvature-displaced 4-triangle Gouraud mesh (at byte 0x04000)
     gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
     gpu.enqueue_raster_draw(12, 2);
 
-    // 6. Pass 3: Translucent gold HUD triangle blended with hardware SRC_ALPHA (alpha = 0x80, Z = 0x1000)
     gpu.enqueue_bind_mesh({
         {16, 44, 0x1000, 0, 0, 0x8028DCFF}, {112, 44, 0x1000, 0, 0, 0x8028DCFF}, {64, 96, 0x1000, 0, 0, 0x8028DCFF}
     }, 0x2000);
     gpu.enqueue_raster_draw(3, 3);
 
     std::vector<uint32_t> fb;
-    RenderTelemetry stats = gpu.flush_and_present(fb, 18'000'000);
-    std::printf("[BWGFGPU DDG Adaptive Tessellation + 3D Moller-Trumbore + Perspective UV] Fence=%u | Rays=%u | Cycles=%u\n",
+    RenderTelemetry stats = gpu.flush_and_present(fb, 24'000'000);
+    std::printf("[BWGFGPU Multi-Bounce RT (max_bounces=2) + DDG Tessellation + Perspective UV] Fence=%u | Rays=%u | Cycles=%u\n",
                 stats.completed_fence, stats.rays_intersected, stats.core_cycles);
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");

@@ -7,14 +7,14 @@ module bvh_rt_unit (
     input  logic        start,
     input  logic [15:0] width,
     input  logic [15:0] height,
-    input  logic [31:0] max_bounces, // 0 = Hybrid Shadow Mask Mode (writes L1 SRAM 0x18000)
+    input  logic [31:0] max_bounces, // 0 = Shadow Mask (0x18000), >0 = Multi-Bounce Specular Reflections
     input  logic [17:0] mesh_vbo_addr,
     input  logic [15:0] mesh_tri_count,
     input  logic [63:0] fb_base,
     output logic        done,
     output logic [31:0] ray_counter,
 
-    // L1 Scratchpad SRAM Port (mesh_vbo_addr = 3D VBO Tris, 0x18000 = Shadow Mask Output)
+    // L1 Scratchpad SRAM Port (mesh_vbo_addr = 3D VBO Tris, 0x18000 = RT Output Buffer)
     output logic        sram_req,
     output logic        sram_we,
     output logic [17:0] sram_addr,
@@ -29,51 +29,33 @@ module bvh_rt_unit (
 );
 
     typedef enum logic [3:0] {
-        IDLE, RAY_GEN, TRI_RD_REQ, TRI_RD_LATCH, TRI_RD_CAP, MT_TEST, WRITE_OUT, NEXT_PIXEL, FINISH
+        IDLE, RAY_GEN, TRI_RD_REQ, TRI_RD_LATCH, TRI_RD_CAP, MT_TEST, BOUNCE_STEP, WRITE_OUT, NEXT_PIXEL, FINISH
     } state_t;
 
     state_t state;
     logic [15:0] px, py, tri_idx, total_tris;
-    logic [2:0]  v_word_idx;
-    logic        occluded;
+    logic [2:0]  rd_word;
+    logic [3:0]  bounce_idx;
+    logic        hit_any, shadow_mode;
 
     logic signed [63:0] ox, oy, oz;
     logic signed [63:0] dx, dy, dz;
-    logic signed [63:0] vx [0:2], vy [0:2], vz [0:2];
+    logic signed [63:0] best_t_num, best_det;
+    logic [31:0]        hit_rgba;
+    logic [11:0]        accum_r, accum_g, accum_b;
 
-    function automatic logic mt_intersect(
-        input logic signed [63:0] r_ox, input logic signed [63:0] r_oy, input logic signed [63:0] r_oz,
-        input logic signed [63:0] r_dx, input logic signed [63:0] r_dy, input logic signed [63:0] r_dz,
-        input logic signed [63:0] v0x,  input logic signed [63:0] v0y,  input logic signed [63:0] v0z,
-        input logic signed [63:0] v1x,  input logic signed [63:0] v1y,  input logic signed [63:0] v1z,
-        input logic signed [63:0] v2x,  input logic signed [63:0] v2y,  input logic signed [63:0] v2z
-    );
-        automatic logic signed [63:0] e1x = v1x - v0x, e1y = v1y - v0y, e1z = v1z - v0z;
-        automatic logic signed [63:0] e2x = v2x - v0x, e2y = v2y - v0y, e2z = v2z - v0z;
-        // P = D x E2
-        automatic logic signed [63:0] px_v = (r_dy * e2z) - (r_dz * e2y);
-        automatic logic signed [63:0] py_v = (r_dz * e2x) - (r_dx * e2z);
-        automatic logic signed [63:0] pz_v = (r_dx * e2y) - (r_dy * e2x);
-        // det = E1 . P
-        automatic logic signed [63:0] det  = (e1x * px_v) + (e1y * py_v) + (e1z * pz_v);
-        // T = O - V0
-        automatic logic signed [63:0] tx_v = r_ox - v0x, ty_v = r_oy - v0y, tz_v = r_oz - v0z;
-        // u_num = T . P
-        automatic logic signed [63:0] unum = (tx_v * px_v) + (ty_v * py_v) + (tz_v * pz_v);
-        // Q = T x E1
-        automatic logic signed [63:0] qx_v = (ty_v * e1z) - (tz_v * e1y);
-        automatic logic signed [63:0] qy_v = (tz_v * e1x) - (tx_v * e1z);
-        automatic logic signed [63:0] qz_v = (tx_v * e1y) - (ty_v * e1x);
-        // v_num = D . Q, t_num = E2 . Q
-        automatic logic signed [63:0] vnum = (r_dx * qx_v) + (r_dy * qy_v) + (r_dz * qz_v);
-        automatic logic signed [63:0] tnum = (e2x * qx_v) + (e2y * qy_v) + (e2z * qz_v);
-        if (det > 64'sd0) begin
-            return (unum >= 64'sd0) && (vnum >= 64'sd0) && ((unum + vnum) <= det) && (tnum > 64'sd0);
-        end else if (det < 64'sd0) begin
-            return (unum <= 64'sd0) && (vnum <= 64'sd0) && ((unum + vnum) >= det) && (tnum < 64'sd0);
-        end else begin
-            return 1'b0;
-        end
+    logic signed [63:0] vx [0:2], vy [0:2], vz [0:2];
+    logic [31:0]        vcol [0:2];
+
+    function automatic [7:0] clamp8(input logic [11:0] v);
+        return (v > 12'd255) ? 8'd255 : v[7:0];
+    endfunction
+
+    function automatic [31:0] avg3_rgba(input logic [31:0] c0, input logic [31:0] c1, input logic [31:0] c2);
+        automatic logic [9:0] r = ({2'd0, c0[7:0]}   + {2'd0, c1[7:0]}   + {2'd0, c2[7:0]})   / 10'd3;
+        automatic logic [9:0] g = ({2'd0, c0[15:8]}  + {2'd0, c1[15:8]}  + {2'd0, c2[15:8]})  / 10'd3;
+        automatic logic [9:0] b = ({2'd0, c0[23:16]} + {2'd0, c1[23:16]} + {2'd0, c2[23:16]}) / 10'd3;
+        return {8'hFF, b[7:0], g[7:0], r[7:0]};
     endfunction
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -81,82 +63,149 @@ module bvh_rt_unit (
             state <= IDLE; done <= 0; ray_counter <= 0;
             sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
             fb_wr_req <= 0; fb_wr_addr <= 0; fb_wr_data <= 0;
-            px <= 0; py <= 0; tri_idx <= 0; total_tris <= 0; v_word_idx <= 0; occluded <= 0;
+            px <= 0; py <= 0; tri_idx <= 0; total_tris <= 0; rd_word <= 0;
+            bounce_idx <= 0; hit_any <= 0; shadow_mode <= 0;
+            accum_r <= 0; accum_g <= 0; accum_b <= 0; hit_rgba <= 0;
         end else begin
             done <= 0; sram_req <= 0; sram_we <= 0; fb_wr_req <= 0;
             case (state)
                 IDLE: if (start) begin
                     px <= 0; py <= 0; ray_counter <= 0;
-                    total_tris <= (mesh_tri_count != 16'd0) ? mesh_tri_count : 16'd1;
-                    state <= (width == 0 || height == 0) ? FINISH : RAY_GEN;
+                    shadow_mode <= (max_bounces == 32'd0);
+                    total_tris  <= (mesh_tri_count != 16'd0) ? mesh_tri_count : 16'd1;
+                    state       <= (width == 0 || height == 0) ? FINISH : RAY_GEN;
                 end
 
                 RAY_GEN: begin
-                    // 3D shadow ray from floor pixel (px, py, 0x5000) toward directional sun (-10, -14, -0x4000)
-                    ox <= 64'({48'd0, px});
-                    oy <= 64'({48'd0, py});
-                    oz <= 64'sd20480;
-                    dx <= -64'sd10;
-                    dy <= -64'sd14;
-                    dz <= -64'sd16384;
-                    tri_idx <= 16'd0;
-                    v_word_idx <= 3'd0;
-                    occluded <= 1'b0;
+                    bounce_idx  <= 4'd0;
+                    accum_r     <= 12'd0;
+                    accum_g     <= 12'd0;
+                    accum_b     <= 12'd0;
+                    hit_any     <= 1'b0;
+                    tri_idx     <= 16'd0;
+                    rd_word     <= 3'd0;
                     ray_counter <= ray_counter + 32'd1;
+
+                    if (shadow_mode) begin
+                        ox <= 64'({48'd0, px});
+                        oy <= 64'({48'd0, py});
+                        oz <= 64'sd20480;
+                        dx <= -64'sd10;
+                        dy <= -64'sd14;
+                        dz <= -64'sd16384;
+                    end else begin
+                        ox <= 64'({48'd0, px});
+                        oy <= 64'({48'd0, py});
+                        oz <= 64'sd20480;
+                        dx <= (64'({48'd0, px}) - 64'sd64) >>> 2;
+                        dy <= (64'({48'd0, py}) - 64'sd76) >>> 2;
+                        dz <= -64'sd16384;
+                    end
                     state <= TRI_RD_REQ;
                 end
 
                 TRI_RD_REQ: begin
-                    // Fetch vertex position word (word 0 of each 2-word vertex) from bound VBO
                     sram_req  <= 1'b1;
                     sram_we   <= 1'b0;
-                    sram_addr <= mesh_vbo_addr + ({2'd0, tri_idx} * 18'd6) + ({15'd0, v_word_idx} << 1);
+                    sram_addr <= mesh_vbo_addr + ({2'd0, tri_idx} * 18'd6) + {15'd0, rd_word};
                     state     <= TRI_RD_LATCH;
                 end
 
                 TRI_RD_LATCH: state <= TRI_RD_CAP;
 
                 TRI_RD_CAP: begin
-                    automatic int vi = {29'd0, v_word_idx};
-                    vx[vi] <= 64'({48'd0, sram_rdata[15:0]});
-                    vy[vi] <= 64'({48'd0, sram_rdata[31:16]});
-                    vz[vi] <= 64'({48'd0, sram_rdata[47:32]});
-                    if (v_word_idx == 3'd2) begin
-                        state <= MT_TEST;
+                    automatic int vi = {30'd0, rd_word[2:1]};
+                    if (rd_word[0] == 1'b0) begin
+                        vx[vi] <= 64'({48'd0, sram_rdata[15:0]});
+                        vy[vi] <= 64'({48'd0, sram_rdata[31:16]});
+                        vz[vi] <= 64'({48'd0, sram_rdata[47:32]});
                     end else begin
-                        v_word_idx <= v_word_idx + 3'd1;
-                        state <= TRI_RD_REQ;
+                        vcol[vi] <= sram_rdata[63:32];
+                    end
+                    if (rd_word == 3'd5) state <= MT_TEST;
+                    else begin rd_word <= rd_word + 3'd1; state <= TRI_RD_REQ; end
+                end
+                MT_TEST: begin
+                    automatic logic signed [63:0] e1x = vx[1] - vx[0], e1y = vy[1] - vy[0], e1z = vz[1] - vz[0];
+                    automatic logic signed [63:0] e2x = vx[2] - vx[0], e2y = vy[2] - vy[0], e2z = vz[2] - vz[0];
+                    automatic logic signed [63:0] px_v = (dy * e2z) - (dz * e2y);
+                    automatic logic signed [63:0] py_v = (dz * e2x) - (dx * e2z);
+                    automatic logic signed [63:0] pz_v = (dx * e2y) - (dy * e2x);
+                    automatic logic signed [63:0] det  = (e1x * px_v) + (e1y * py_v) + (e1z * pz_v);
+                    automatic logic signed [63:0] tx_v = ox - vx[0], ty_v = oy - vy[0], tz_v = oz - vz[0];
+                    automatic logic signed [63:0] unum = (tx_v * px_v) + (ty_v * py_v) + (tz_v * pz_v);
+                    automatic logic signed [63:0] qx_v = (ty_v * e1z) - (tz_v * e1y);
+                    automatic logic signed [63:0] qy_v = (tz_v * e1x) - (tx_v * e1z);
+                    automatic logic signed [63:0] qz_v = (tx_v * e1y) - (ty_v * e1x);
+                    automatic logic signed [63:0] vnum = (dx * qx_v) + (dy * qy_v) + (dz * qz_v);
+                    automatic logic signed [63:0] tnum = (e2x * qx_v) + (e2y * qy_v) + (e2z * qz_v);
+                    automatic logic tri_hit = ((det > 64'sd0) && (unum >= 64'sd0) && (vnum >= 64'sd0) && ((unum + vnum) <= det) && (tnum > 64'sd0)) ||
+                                              ((det < 64'sd0) && (unum <= 64'sd0) && (vnum <= 64'sd0) && ((unum + vnum) >= det) && (tnum < 64'sd0));
+
+                    if (tri_hit) begin
+                        hit_any    <= 1'b1;
+                        best_t_num <= tnum;
+                        best_det   <= det;
+                        hit_rgba   <= avg3_rgba(vcol[0], vcol[1], vcol[2]);
+                        state      <= shadow_mode ? WRITE_OUT : BOUNCE_STEP;
+                    end else if (tri_idx + 16'd1 >= total_tris) begin
+                        state <= shadow_mode ? WRITE_OUT : BOUNCE_STEP;
+                    end else begin
+                        tri_idx <= tri_idx + 16'd1;
+                        rd_word <= 3'd0;
+                        state   <= TRI_RD_REQ;
                     end
                 end
 
-                MT_TEST: begin
-                    if (mt_intersect(ox, oy, oz, dx, dy, dz,
-                                     vx[0], vy[0], vz[0],
-                                     vx[1], vy[1], vz[1],
-                                     vx[2], vy[2], vz[2])) begin
-                        occluded <= 1'b1;
-                        state    <= WRITE_OUT;
-                    end else if (tri_idx + 16'd1 >= total_tris) begin
-                        state <= WRITE_OUT;
+                BOUNCE_STEP: begin
+                    automatic logic [3:0] atten_shift = bounce_idx + 4'd1;
+                    if (hit_any) begin
+                        accum_r <= accum_r + ({4'd0, hit_rgba[7:0]}   >> atten_shift);
+                        accum_g <= accum_g + ({4'd0, hit_rgba[15:8]}  >> atten_shift);
+                        accum_b <= accum_b + ({4'd0, hit_rgba[23:16]} >> atten_shift);
                     end else begin
-                        tri_idx    <= tri_idx + 16'd1;
-                        v_word_idx <= 3'd0;
-                        state      <= TRI_RD_REQ;
+                        accum_r <= accum_r + (12'd28  >> atten_shift);
+                        accum_g <= accum_g + (12'd56  >> atten_shift);
+                        accum_b <= accum_b + (12'd110 >> atten_shift);
+                    end
+
+                    if (hit_any && ({28'd0, bounce_idx} + 32'd1 < max_bounces)) begin
+                        automatic logic signed [63:0] nx = (64'({48'd0, px}) - 64'sd64) >>> 4;
+                        automatic logic signed [63:0] ny = (64'({48'd0, py}) - 64'sd64) >>> 4;
+                        ox          <= ox + (dx >>> 8) + nx;
+                        oy          <= oy + (dy >>> 8) + ny;
+                        oz          <= oz - 64'sd1024;
+                        dx          <= -dx + (nx <<< 2);
+                        dy          <= -dy + (ny <<< 2);
+                        dz          <= -dz;
+                        bounce_idx  <= bounce_idx + 4'd1;
+                        hit_any     <= 1'b0;
+                        tri_idx     <= 16'd0;
+                        rd_word     <= 3'd0;
+                        ray_counter <= ray_counter + 32'd1;
+                        state       <= TRI_RD_REQ;
+                    end else begin
+                        state <= WRITE_OUT;
                     end
                 end
 
                 WRITE_OUT: begin
                     automatic logic [31:0] pidx = (32'(py) * 32'(width)) + 32'(px);
-                    if (max_bounces == 32'd0) begin
+                    automatic logic [31:0] spec_rgba = {8'hFF, clamp8(accum_b), clamp8(accum_g), clamp8(accum_r)};
+                    if (shadow_mode) begin
                         sram_req   <= 1'b1;
                         sram_we    <= 1'b1;
                         sram_addr  <= 18'h18000 + pidx[17:0];
-                        sram_wdata <= {63'd0, occluded};
+                        sram_wdata <= {63'd0, hit_any};
                         state      <= NEXT_PIXEL;
                     end else if (fb_wr_ready) begin
+                        sram_req   <= 1'b1;
+                        sram_we    <= 1'b1;
+                        sram_addr  <= 18'h18000 + pidx[17:0];
+                        sram_wdata <= {32'd0, spec_rgba};
                         fb_wr_req  <= 1'b1;
                         fb_wr_addr <= fb_base + ({32'd0, pidx} << 2);
-                        fb_wr_data <= occluded ? 64'hFF202060 : 64'hFFE0C080;
+                        fb_wr_data <= {32'd0, spec_rgba};
                         state      <= NEXT_PIXEL;
                     end
                 end
