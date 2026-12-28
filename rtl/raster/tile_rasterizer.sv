@@ -79,8 +79,8 @@ module tile_rasterizer (
                             automatic logic [15:0] py = ty + {13'd0, ry};
                             if (inst_count[15:0] == 16'd2) begin
                                 // Layer 2: Opaque crimson diamond (closer Z on center, farther Z on edges to test Z-culling)
-                                automatic int signed dx = int'(px) - int'(fb_width >> 1);
-                                automatic int signed dy = int'(py) - int'(fb_height >> 1);
+                                automatic int signed dx = int'(px) - (int'(fb_width) >>> 1);
+                                automatic int signed dy = int'(py) - (int'(fb_height) >>> 1);
                                 automatic int signed manh = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
                                 latched_rgba[i] <= (manh < 36) ? {8'hFF, 8'd45, 8'd55, 8'd235} : {8'h00, 8'd0, 8'd0, 8'd0};
                             end else if (inst_count[15:0] >= 16'd3) begin
