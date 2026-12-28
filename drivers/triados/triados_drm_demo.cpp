@@ -20,6 +20,14 @@ static uint64_t pack_vtx_attr(uint16_t u, uint16_t v, uint32_t abgr) {
     return (uint64_t(abgr) << 32) | (uint64_t(v) << 16) | u;
 }
 
+static uint64_t pack_bvh_min(uint16_t min_x, uint16_t min_y, uint16_t min_z) {
+    return (uint64_t(min_z) << 32) | (uint64_t(min_y) << 16) | min_x;
+}
+static uint64_t pack_bvh_max(uint8_t left_or_first, uint8_t right_or_count, uint16_t max_x, uint16_t max_y, uint16_t max_z) {
+    return (uint64_t(left_or_first) << 56) | (uint64_t(right_or_count) << 48) |
+           (uint64_t(max_z) << 32) | (uint64_t(max_y) << 16) | max_x;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Vbwgfgpu_top rtl;
@@ -55,11 +63,12 @@ int main(int argc, char** argv) {
     }
 
     // 1. Allocate GEM Buffer Objects for Texture, Shader Binary, Floor VBO, and Hero Mesh VBO
-    DrmBwgfGemCreate tex_bo{64 * 64 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, back_fb{W * H * 4};
+    DrmBwgfGemCreate tex_bo{64 * 64 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &tex_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &shd_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &floor_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &mesh_bo);
+    drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &bvh_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &back_fb);
 
     // Populate checkerboard texture GEM BO
@@ -97,6 +106,13 @@ int main(int argc, char** argv) {
     };
     drm.gem_write(floor_bo.handle, floor_vbo.data(), floor_vbo.size() * 8);
 
+    std::vector<uint64_t> bvh_nodes = {
+        pack_bvh_min(14, 24, 0x1800), pack_bvh_max(1, 2, 114, 110, 0x2C00),
+        pack_bvh_min(14, 24, 0x1800), pack_bvh_max(0, 0x80 | 2, 114, 80, 0x2C00),
+        pack_bvh_min(14, 56, 0x1800), pack_bvh_max(2, 0x80 | 2, 114, 110, 0x2C00)
+    };
+    drm.gem_write(bvh_bo.handle, bvh_nodes.data(), bvh_nodes.size() * 8);
+
     // 2. KMS Page-Flip CRTC to back_fb GEM BO before rendering
     DrmModePageFlip flip{back_fb.handle, 0};
     drm.ioctl(DrmIoctl::MODE_PAGE_FLIP, &flip);
@@ -108,12 +124,14 @@ int main(int argc, char** argv) {
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x1000 >> 3, 1,
         pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH,0, 4, 1), // Subdivide 1 -> 4 displaced tris at L1 0x04000 (word 0x0800)
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
         pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 2, // 2-bounce specular reflection
         pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 0, // 3D shadow mask
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), floor_bo.dma_paddr, (0x0000ULL << 32) | (floor_vbo.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0000, 2,
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 1,
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 2
     };
