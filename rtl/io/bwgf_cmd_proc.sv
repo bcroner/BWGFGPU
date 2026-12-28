@@ -68,6 +68,7 @@ module bwgf_cmd_proc (
                     8'h01: begin fence_value <= cmd_imm32; irq_status[0] <= 1; state <= ST_IDLE; end
                     8'h02: begin igdc_src_addr <= cmd_pay0; igdc_dst_sram <= cmd_pay1[63:32]; igdc_comp_len <= cmd_pay1[23:0]; igdc_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h03: begin shd_dma_addr <= cmd_pay0; shd_words_rem <= cmd_pay1[9:0]; shd_icache_ptr <= cmd_imm32[9:0]; state <= ST_LOAD_SHD_REQ; end
+                    8'h04: begin mesh_vbo_addr <= cmd_pay0[17:0]; mesh_tri_count <= cmd_pay1[15:0]; state <= ST_IDLE; end
                     8'h05: begin ddg_mode <= cmd_flags; ddg_count <= cmd_imm32; ddg_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h06: begin rast_vert_count <= cmd_pay0[31:0]; rast_inst_count <= cmd_pay1[31:0]; rast_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h07: begin rt_width <= cmd_pay0[15:0]; rt_height <= cmd_pay0[31:16]; rt_max_bounces <= cmd_pay1[31:0]; rt_start <= 1; state <= ST_WAIT_UNIT; end

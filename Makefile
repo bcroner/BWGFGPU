@@ -31,3 +31,8 @@ backend_demo:
 	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
 		--top-module bwgfgpu_top $(RTL_SRCS) backends/bwgfgraphics/bwgfgpu_backend_demo.cpp
 	./obj_dir/Vbwgfgpu_top
+
+triados_drm:
+	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
+		--top-module bwgfgpu_top $(RTL_SRCS) drivers/triados/triados_drm_demo.cpp
+	./obj_dir/Vbwgfgpu_top
