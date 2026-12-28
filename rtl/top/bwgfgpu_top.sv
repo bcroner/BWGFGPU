@@ -59,7 +59,7 @@ module bwgfgpu_top (
         .sram_we(igdc_sram_we), .sram_waddr(igdc_sram_waddr), .sram_wdata(igdc_sram_wdata)
     );
     ddg_core u_ddg (
-        .clk(clk), .rst_n(rst_n), .start(ddg_start), .mode(ddg_mode), .elem_count(ddg_count), .done(ddg_done),
+        .clk(clk), .rst_n(rst_n), .start(ddg_start), .mode(ddg_mode), .count(ddg_count), .mesh_vbo_addr(mesh_vbo_addr), .done(ddg_done),
         .sram_raddr(ddg_sram_raddr), .sram_rdata(l1_sram_rdata), .sram_we(ddg_sram_we), .sram_waddr(ddg_sram_waddr), .sram_wdata(ddg_sram_wdata)
     );
     bvh_rt_unit u_rt (
