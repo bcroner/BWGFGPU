@@ -214,10 +214,10 @@ module tile_rasterizer (
                             automatic logic [7:0] ia_raw = persp_interp_u8(w0, w1, w2, wsum, vcol[0][31:24], vcol[1][31:24], vcol[2][31:24]);
                             automatic logic [10:0] ia_msaa = ({3'd0, ia_raw} * {8'd0, scov}) >> 2;
                             automatic logic [7:0] ia = ia_msaa[7:0];
-                            lane_z[i]         <= z_interp[15:0];
-                            lane_col[i]       <= {ia, ib, ig, ir};
                             automatic logic signed [31:0] du_step = (wsum != 0) ? ((64'(w_inv[1] - w_inv[0]) * 64'(vu_q16[1] - vu_q16[0])) / wsum) : 32'd0;
                             automatic logic [2:0] lod = calc_mip_lod(du_step);
+                            lane_z[i]         <= z_interp[15:0];
+                            lane_col[i]       <= {ia, ib, ig, ir};
                             tile_lane_uv[i]   <= {lod, 5'd0, v_q16[23:0], u_q16[31:0]};
                             tile_lane_vcol[i] <= {ia, ib, ig, ir};
                         end else begin
