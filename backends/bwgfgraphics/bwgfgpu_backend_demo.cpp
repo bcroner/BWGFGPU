@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint32_t> fb;
     RenderTelemetry stats = gpu.flush_and_present(fb, 12'000'000);
-    std::printf("[BWGFGPU 3-Layer Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
+    std::printf("[BWGFGPU 3-Layer Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles); std::printf("STATUS=0x%08X HEAD=%u TAIL=%u\n", gpu.read_mmio(MmioReg::GPU_STATUS), gpu.read_mmio(MmioReg::RING_HEAD), gpu.read_mmio(MmioReg::RING_TAIL));
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");
     fprintf(fp, "P6\n%u %u\n255\n", W, H);
