@@ -38,7 +38,7 @@ module tile_rasterizer (
         IDLE,
         V_RD_REQ, V_RD_LATCH, V_RD_CAP, TRI_SETUP,
         TILE_START_ROW, TILE_WAIT_SHADE,
-        Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, ROP_BLEND_WRITE, NEXT_LANE,
+        Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, S_READ, S_LATCH, S_WAIT, ROP_BLEND_WRITE, NEXT_LANE,
         NEXT_TRI, FINISH
     } state_t;
 
@@ -205,6 +205,18 @@ module tile_rasterizer (
                     automatic logic [7:0]  sa = sc[31:24];
                     if (sa == 8'hFF) final_rgba <= sc;
                     else final_rgba <= {8'hFF, alpha_blend_ch(sc[23:16], dc[23:16], sa), alpha_blend_ch(sc[15:8], dc[15:8], sa), alpha_blend_ch(sc[7:0], dc[7:0], sa)};
+                    state <= S_READ;
+                end
+                S_READ: begin sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h18000 + cur_pidx[17:0]; state <= S_LATCH; end
+                S_LATCH: state <= S_WAIT;
+                S_WAIT: begin
+                    // Modulate receiver geometry (frag_z >= 0x3000) with ray-traced shadow mask (42% sky ambient)
+                    if (sram_rdata[0] && (frag_z >= 16'h3000)) begin
+                        automatic logic [15:0] sr = {8'd0, final_rgba[7:0]}   * 16'd108;
+                        automatic logic [15:0] sg = {8'd0, final_rgba[15:8]}  * 16'd114;
+                        automatic logic [15:0] sb = {8'd0, final_rgba[23:16]} * 16'd132;
+                        final_rgba <= {final_rgba[31:24], sb[15:8], sg[15:8], sr[15:8]};
+                    end
                     state <= ROP_BLEND_WRITE;
                 end
                 ROP_BLEND_WRITE: if (fb_wr_ready) begin
