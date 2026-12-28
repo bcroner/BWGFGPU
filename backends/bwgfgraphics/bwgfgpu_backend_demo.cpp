@@ -40,7 +40,6 @@ int main(int argc, char** argv) {
     BWGFGPUAdapter gpu(bus);
     if (!gpu.initialize(W, H)) return 1;
 
-    // 1. Stream 64x64 RGBA8 procedural checkerboard texture into L1 SRAM word 0x0C000 (byte 0x60000)
     std::vector<uint64_t> tex_words;
     tex_words.reserve(4096);
     for (uint32_t y = 0; y < 64; ++y) {
@@ -58,20 +57,21 @@ int main(int argc, char** argv) {
     std::ostringstream ss; ss << ifs.rdbuf();
     if (!gpu.enqueue_bwgsl_shader(ss.str(), 0)) return 2;
 
-    // 2. Pass 1: Two fullscreen triangles shaded by 8 parallel cores via TEX_SAMPLE (Z = 0x5000)
+    // Pass 1: Perspective-tilted textured quad (near bottom Z=0x2800 -> far top Z=0x7800, Q8.8 UVs 0..63<<8)
+    constexpr uint16_t UV_MAX = 63 << 8;
     gpu.enqueue_bind_mesh({
-        {0, 0, 0x5000, 0, 0, 0xFFFFFFFF}, {128, 0, 0x5000, 0, 0, 0xFFFFFFFF}, {128, 128, 0x5000, 0, 0, 0xFFFFFFFF},
-        {0, 0, 0x5000, 0, 0, 0xFFFFFFFF}, {128, 128, 0x5000, 0, 0, 0xFFFFFFFF}, {0, 128, 0x5000, 0, 0, 0xFFFFFFFF}
+        {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {96, 16, 0x7800, UV_MAX, 0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF},
+        {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF}, {4, 120, 0x2800, 0,      UV_MAX, 0xFFFFFFFF}
     }, 0x0000);
     gpu.enqueue_raster_draw(6, 1);
 
-    // 3. Pass 2: Sloped 3D crimson triangle piercing the textured background plane (Z = 0x2000 on left -> 0x8000 on right!)
+    // Pass 2: Smooth Gouraud-shaded RGB triangle piercing the perspective floor (Z = 0x2000 -> 0x7000)
     gpu.enqueue_bind_mesh({
-        {20, 20, 0x2000, 0, 0, 0xFF3A2CE6}, {112, 64, 0x8000, 0, 0, 0xFF3A2CE6}, {20, 108, 0x2000, 0, 0, 0xFF3A2CE6}
+        {18, 28, 0x2000, 0, 0, 0xFF2020FF}, {110, 64, 0x7000, 0, 0, 0xFF20FF20}, {18, 106, 0x2000, 0, 0, 0xFFFF4020}
     }, 0x1000);
     gpu.enqueue_raster_draw(3, 2);
 
-    // 4. Pass 3: Translucent gold HUD triangle blended with hardware SRC_ALPHA (alpha = 0x80, Z = 0x1000)
+    // Pass 3: Translucent gold HUD triangle blended with hardware SRC_ALPHA (alpha = 0x80, Z = 0x1000)
     gpu.enqueue_bind_mesh({
         {16, 44, 0x1000, 0, 0, 0x8028DCFF}, {112, 44, 0x1000, 0, 0, 0x8028DCFF}, {64, 96, 0x1000, 0, 0, 0x8028DCFF}
     }, 0x2000);
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint32_t> fb;
     RenderTelemetry stats = gpu.flush_and_present(fb, 12'000'000);
-    std::printf("[BWGFGPU VBO Edge-Eq + Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
+    std::printf("[BWGFGPU Perspective UV + Gouraud + Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");
     fprintf(fp, "P6\n%u %u\n255\n", W, H);
