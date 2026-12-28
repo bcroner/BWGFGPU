@@ -11,9 +11,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Verilator
+      - name: Install Verilator & C++20 Toolchain
         run: sudo apt-get update && sudo apt-get install -y verilator build-essential
-      - name: Lint & Simulate BWGFGPU Top
-        run: make sim
-      - name: Verify Rendered Frame Output
-        run: test -s bwgfgpu_out.ppm
+      - name: Lint Shader Core & Wavefront Scheduler
+        run: make lint_shader
+      - name: Assemble .bwgsl Curvature Shader
+        run: make asm
+      - name: Run Top-Level RTL Testbench (make sim)
+        run: make sim && test -s bwgfgpu_out.ppm
+      - name: Run BriansOmnibus DMA Bridge (make omnibus)
+        run: make omnibus
+      - name: Run BWGFGraphics Backend Demo (make backend_demo)
+        run: make backend_demo && test -s engine_bwgfgpu_frame.ppm
+      - name: Run TriadOS DRM/KMS Ring-Buffer Demo (make triados_drm)
+        run: make triados_drm && test -s triados_drm_frame.ppm
