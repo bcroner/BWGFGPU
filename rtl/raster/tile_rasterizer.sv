@@ -35,7 +35,7 @@ module tile_rasterizer (
 );
 
     typedef enum logic [4:0] {
-        IDLE, Z_CLEAR,
+        IDLE, Z_CLEAR, INST_RD_REQ, INST_RD_LATCH, INST_RD_CAP,
         V_RD_REQ, V_RD_LATCH, V_RD_CAP, TRI_SETUP,
         TILE_START_ROW, TILE_WAIT_SHADE,
         Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, S_READ, S_LATCH, S_WAIT, ROP_BLEND_WRITE, NEXT_LANE,
@@ -43,7 +43,9 @@ module tile_rasterizer (
     } state_t;
 
     state_t state;
-    logic [15:0] tri_idx, total_tris;
+    logic [15:0] tri_idx, total_tris, cur_inst, total_insts;
+    logic signed [31:0] inst_dx, inst_dy, inst_dz;
+    logic [15:0] inst_tint;
     logic [2:0]  v_word_idx;
     logic signed [31:0] vx [0:2], vy [0:2], vz [0:2];
     logic signed [31:0] vu_q16 [0:2], vv_q16 [0:2], w_inv [0:2];
@@ -119,22 +121,25 @@ module tile_rasterizer (
             state <= IDLE; done <= 0; fb_wr_req <= 0; tile_disp_req <= 0;
             sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
             tile_base_x <= 0; tile_base_y <= 0; tx <= 0; ty <= 0; ry <= 0; lx <= 0;
-            tri_idx <= 0; total_tris <= 0; v_word_idx <= 0;
+            tri_idx <= 0; total_tris <= 0; cur_inst <= 0; total_insts <= 1; inst_dx <= 0; inst_dy <= 0; inst_dz <= 0; inst_tint <= 0; v_word_idx <= 0;
         end else begin
             done <= 0; fb_wr_req <= 0; tile_disp_req <= 0; sram_req <= 0; sram_we <= 0;
             case (state)
                 IDLE: if (start) begin
                     automatic logic [15:0] ntris = (mesh_tri_count != 16'd0) ? mesh_tri_count : vert_count[15:0];
+                    automatic logic [15:0] ninst = (inst_count[15:0] != 16'd0) ? inst_count[15:0] : 16'd1;
                     if (fb_width == 0 || fb_height == 0 || ntris == 0) state <= FINISH;
                     else begin
-                        tri_idx <= 16'd0; total_tris <= ntris; v_word_idx <= 3'd0; z_clr_idx <= 32'd0;
-                        state <= (inst_count[15:0] == 16'd1) ? Z_CLEAR : V_RD_REQ;
+                        tri_idx <= 16'd0; total_tris <= ntris; cur_inst <= 16'd0; total_insts <= ninst;
+                        inst_dx <= 32'sd0; inst_dy <= 32'sd0; inst_dz <= 32'sd0; inst_tint <= 16'd0;
+                        v_word_idx <= 3'd0; z_clr_idx <= 32'd0;
+                        state <= inst_count[16] ? Z_CLEAR : ((ninst > 16'd1) ? INST_RD_REQ : V_RD_REQ);
                     end
                 end
                 Z_CLEAR: begin
                     automatic logic [31:0] total_px = 32'(fb_width) * 32'(fb_height);
                     if (z_clr_idx >= total_px) begin
-                        state <= V_RD_REQ;
+                        state <= (total_insts > 16'd1) ? INST_RD_REQ : V_RD_REQ;
                     end else begin
                         sram_req   <= 1'b1;
                         sram_we    <= 1'b1;
@@ -142,6 +147,19 @@ module tile_rasterizer (
                         sram_wdata <= 64'h0000_0000_0000_FFFF;
                         z_clr_idx  <= z_clr_idx + 32'd1;
                     end
+                end
+                INST_RD_REQ: begin
+                    sram_req <= 1'b1; sram_we <= 1'b0;
+                    sram_addr <= 18'h08000 + {2'd0, cur_inst};
+                    state <= INST_RD_LATCH;
+                end
+                INST_RD_LATCH: state <= INST_RD_CAP;
+                INST_RD_CAP: begin
+                    inst_dx   <= {{16{sram_rdata[15]}}, sram_rdata[15:0]};
+                    inst_dy   <= {{16{sram_rdata[31]}}, sram_rdata[31:16]};
+                    inst_dz   <= {{16{sram_rdata[47]}}, sram_rdata[47:32]};
+                    inst_tint <= sram_rdata[63:48];
+                    state     <= V_RD_REQ;
                 end
                 V_RD_REQ: begin
                     sram_req <= 1'b1; sram_we <= 1'b0;
@@ -152,15 +170,24 @@ module tile_rasterizer (
                 V_RD_CAP: begin
                     automatic int vi = {30'd0, v_word_idx[2:1]};
                     if (v_word_idx[0] == 1'b0) begin
-                        automatic logic [15:0] z_clamped = (sram_rdata[47:32] < 16'h0100) ? 16'h0100 : sram_rdata[47:32];
-                        vx[vi]    <= {16'd0, sram_rdata[15:0]};
-                        vy[vi]    <= {16'd0, sram_rdata[31:16]};
-                        vz[vi]    <= {16'd0, sram_rdata[47:32]};
-                        w_inv[vi] <= 32'sd1073741824 / {16'd0, z_clamped}; // Q30 / Z16 = Q14 reciprocal depth
+                        automatic logic signed [31:0] tz = {16'd0, sram_rdata[47:32]} + inst_dz;
+                        automatic logic [15:0] z_eff = (tz < 32'sd256) ? 16'h0100 : ((tz > 32'sd65535) ? 16'hFFFF : tz[15:0]);
+                        vx[vi]    <= {16'd0, sram_rdata[15:0]} + inst_dx;
+                        vy[vi]    <= {16'd0, sram_rdata[31:16]} + inst_dy;
+                        vz[vi]    <= {16'd0, z_eff};
+                        w_inv[vi] <= 32'sd1073741824 / {16'd0, z_eff}; // Q30 / Z16 = Q14 reciprocal depth
                     end else begin
+                        automatic logic [31:0] rc = sram_rdata[63:32];
                         vu_q16[vi] <= {8'd0, sram_rdata[15:0], 8'd0};  // Q8.8 -> Q16.16
                         vv_q16[vi] <= {8'd0, sram_rdata[31:16], 8'd0}; // Q8.8 -> Q16.16
-                        vcol[vi]   <= sram_rdata[63:32];
+                        if (inst_tint != 16'd0) begin
+                            automatic logic [13:0] tr = ({6'd0, rc[7:0]}   * {9'd0, inst_tint[4:0]})   >> 5;
+                            automatic logic [13:0] tg = ({6'd0, rc[15:8]}  * {9'd0, inst_tint[9:5]})   >> 5;
+                            automatic logic [13:0] tb = ({6'd0, rc[23:16]} * {9'd0, inst_tint[14:10]}) >> 5;
+                            vcol[vi] <= {rc[31:24], (tb > 14'd255 ? 8'd255 : tb[7:0]), (tg > 14'd255 ? 8'd255 : tg[7:0]), (tr > 14'd255 ? 8'd255 : tr[7:0])};
+                        end else begin
+                            vcol[vi] <= rc;
+                        end
                     end
                     if (v_word_idx == 3'd5) state <= TRI_SETUP;
                     else begin v_word_idx <= v_word_idx + 3'd1; state <= V_RD_REQ; end
@@ -227,7 +254,7 @@ module tile_rasterizer (
                     end
                     lane_cov <= cov;
                     if (cov == 8'd0) begin lx <= 3'd7; state <= NEXT_LANE; end
-                    else if (use_shader_shade && inst_count[15:0] == 16'd1) begin tile_disp_req <= 1'b1; state <= TILE_WAIT_SHADE; end
+                    else if (use_shader_shade && inst_count[16]) begin tile_disp_req <= 1'b1; state <= TILE_WAIT_SHADE; end
                     else begin lx <= 3'd0; state <= Z_READ; end
                 end
                 TILE_WAIT_SHADE: if (tile_disp_done) begin
@@ -297,8 +324,13 @@ module tile_rasterizer (
                     end else begin lx <= lx + 3'd1; state <= Z_READ; end
                 end
                 NEXT_TRI: begin
-                    if (tri_idx + 16'd1 >= total_tris) state <= FINISH;
-                    else begin tri_idx <= tri_idx + 16'd1; v_word_idx <= 3'd0; state <= V_RD_REQ; end
+                    if (tri_idx + 16'd1 < total_tris) begin
+                        tri_idx <= tri_idx + 16'd1; v_word_idx <= 3'd0; state <= V_RD_REQ;
+                    end else if (cur_inst + 16'd1 < total_insts) begin
+                        cur_inst <= cur_inst + 16'd1; tri_idx <= 16'd0; v_word_idx <= 3'd0; state <= INST_RD_REQ;
+                    end else begin
+                        state <= FINISH;
+                    end
                 end
                 FINISH: begin done <= 1; state <= IDLE; end
                 default: state <= IDLE;

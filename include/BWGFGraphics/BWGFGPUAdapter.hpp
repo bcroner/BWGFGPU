@@ -359,6 +359,21 @@ static SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_
         cmd_.push_back(sram_byte_offset >> 3);
         cmd_.push_back(verts.size() / 3);
     }
+    struct InstanceDesc {
+        int16_t dx{0}, dy{0}, dz{0};
+        uint8_t r5{31}, g5{31}, b5{31};
+    };
+    void enqueue_instanced_draw(uint32_t verts, const std::vector<InstanceDesc>& instances) {
+        std::vector<uint64_t> words;
+        words.reserve(instances.size());
+        for (const auto& ins : instances) {
+            uint16_t tint = (uint16_t(ins.b5 & 0x1F) << 10) | (uint16_t(ins.g5 & 0x1F) << 5) | uint16_t(ins.r5 & 0x1F);
+            words.push_back((uint64_t(tint) << 48) | (uint64_t(uint16_t(ins.dz)) << 32) |
+                            (uint64_t(uint16_t(ins.dy)) << 16) | uint16_t(ins.dx));
+        }
+        enqueue_igdc_asset(words, 0x40000); // L1 SRAM word 0x08000 = Instance Descriptor Table
+        enqueue_raster_draw(verts, static_cast<uint32_t>(instances.size()));
+    }
     void enqueue_raster_draw(uint32_t verts, uint32_t inst=1) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0)); cmd_.push_back(verts); cmd_.push_back(inst); }
     void enqueue_raytrace_pass(uint32_t bounces=2) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0)); cmd_.push_back((uint64_t(h_)<<16)|w_); cmd_.push_back(bounces); }
     RenderTelemetry flush_and_present(std::vector<uint32_t>& rgba, uint32_t timeout=2000000) {

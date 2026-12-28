@@ -38,6 +38,12 @@ static std::vector<uint64_t> pack_bdb_raw(const std::vector<uint64_t>& raw) {
     return out;
 }
 
+static uint64_t pack_inst_desc(int16_t dx, int16_t dy, int16_t dz, uint8_t r5, uint8_t g5, uint8_t b5) {
+    uint16_t tint = (uint16_t(b5 & 0x1F) << 10) | (uint16_t(g5 & 0x1F) << 5) | uint16_t(r5 & 0x1F);
+    return (uint64_t(tint) << 48) | (uint64_t(uint16_t(dz)) << 32) |
+           (uint64_t(uint16_t(dy)) << 16) | uint16_t(dx);
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Vbwgfgpu_top rtl;
@@ -73,13 +79,14 @@ int main(int argc, char** argv) {
     }
 
     // 1. Allocate GEM Buffer Objects for Texture, Shader Binary, Floor VBO, and Hero Mesh VBO
-    DrmBwgfGemCreate tex_bo{5440 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
+    DrmBwgfGemCreate tex_bo{5440 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, inst_bo{4 * 8}, bvh_bo{6 * 8}, back_fb{W * H * 4};
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &tex_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &shd_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &floor_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &mesh_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &bvh_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &pierce_bo);
+    drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &inst_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &back_fb);
 
     // Populate 4-level box-filtered mipmap pyramid (64x64 + 32x32 + 16x16 + 8x8 = 5440 texels)
@@ -149,6 +156,15 @@ int main(int argc, char** argv) {
     };
     drm.gem_write(pierce_bo.handle, pierce.data(), pierce.size() * 8);
 
+    // 4-Instance Per-Instance Transform & RGB555 Tint Table (uploaded to L1 SRAM 0x08000 / byte 0x40000)
+    std::vector<uint64_t> inst_table = {
+        pack_inst_desc(  0,   0,      0, 31, 31, 31), // Instance 0: Center Hero Crystal
+        pack_inst_desc(-12, -16,  0x400, 31, 20, 12), // Instance 1: Warm Gold Upper-Left
+        pack_inst_desc( 14, -14, -0x300, 12, 31, 24), // Instance 2: Emerald Upper-Right
+        pack_inst_desc(  6,  14,  0x200, 22, 16, 31)  // Instance 3: Violet Lower-Right
+    };
+    drm.gem_write(inst_bo.handle, inst_table.data(), inst_table.size() * 8);
+
     // 2. KMS Page-Flip CRTC to back_fb GEM BO before rendering
     DrmModePageFlip flip{back_fb.handle, 0};
     drm.ioctl(DrmIoctl::MODE_PAGE_FLIP, &flip);
@@ -166,10 +182,11 @@ int main(int argc, char** argv) {
         pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 0, // 3D shadow mask
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), floor_bo.dma_paddr, (0x0000ULL << 32) | (floor_vbo.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0000, 2,
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 1,
+        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 0x10001,
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 2,
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), inst_bo.dma_paddr, (0x40000ULL << 32) | (inst_table.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 4,
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), pierce_bo.dma_paddr, (0x06000ULL << 32) | (pierce.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0C00, 1,
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 3, 3
