@@ -6,36 +6,53 @@ module tile_rasterizer (
     input  logic        start,
     input  logic [31:0] vert_count,
     input  logic [31:0] inst_count,
+    input  logic [17:0] mesh_vbo_addr,
+    input  logic [15:0] mesh_tri_count,
     input  logic [63:0] fb_base,
     input  logic [15:0] fb_width,
     input  logic [15:0] fb_height,
     output logic        done,
+
     input  logic        use_shader_shade,
     output logic        tile_disp_req,
     output logic [15:0] tile_base_x,
     output logic [15:0] tile_base_y,
     input  logic        tile_disp_done,
     input  logic [31:0] tile_lane_rgba [0:7],
+
     output logic        sram_req,
     output logic        sram_we,
     output logic [17:0] sram_addr,
     output logic [63:0] sram_wdata,
     input  logic [63:0] sram_rdata,
+
     output logic        fb_wr_req,
     output logic [63:0] fb_wr_addr,
     output logic [63:0] fb_wr_data,
     input  logic        fb_wr_ready
 );
 
-    typedef enum logic [3:0] {
-        IDLE, TILE_START_ROW, TILE_WAIT_SHADE,
-        Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, ROP_BLEND_WRITE, NEXT_LANE, FINISH
+    typedef enum logic [4:0] {
+        IDLE,
+        V_RD_REQ, V_RD_LATCH, V_RD_CAP, TRI_SETUP,
+        TILE_START_ROW, TILE_WAIT_SHADE,
+        Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, ROP_BLEND_WRITE, NEXT_LANE,
+        NEXT_TRI, FINISH
     } state_t;
 
     state_t state;
+    logic [15:0] tri_idx, total_tris;
+    logic [2:0]  v_word_idx;
+    logic signed [31:0] vx [0:2], vy [0:2], vz [0:2];
+    logic [31:0] vcol [0:2];
+    logic signed [31:0] area2;
+    logic [15:0] min_tx, max_tx, min_ty, max_ty;
+
     logic [15:0] tx, ty, cur_px, cur_py, frag_z;
     logic [2:0]  ry, lx;
-    logic [31:0] latched_rgba [0:7];
+    logic [7:0]  lane_cov;
+    logic [15:0] lane_z   [0:7];
+    logic [31:0] lane_col [0:7];
     logic [31:0] cur_pidx, final_rgba;
 
     function automatic logic [7:0] alpha_blend_ch(input logic [7:0] src, input logic [7:0] dst, input logic [7:0] a);
@@ -44,64 +61,99 @@ module tile_rasterizer (
         return acc[15:8];
     endfunction
 
+    function automatic logic signed [31:0] edge_fn(input logic signed [31:0] ax, input logic signed [31:0] ay,
+                                                   input logic signed [31:0] bx, input logic signed [31:0] by,
+                                                   input logic signed [31:0] px, input logic signed [31:0] py);
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+    endfunction
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= IDLE; done <= 0; fb_wr_req <= 0; tile_disp_req <= 0;
             sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
             tile_base_x <= 0; tile_base_y <= 0; tx <= 0; ty <= 0; ry <= 0; lx <= 0;
+            tri_idx <= 0; total_tris <= 0; v_word_idx <= 0;
         end else begin
             done <= 0; fb_wr_req <= 0; tile_disp_req <= 0; sram_req <= 0; sram_we <= 0;
             case (state)
                 IDLE: if (start) begin
-                    tx <= 0; ty <= 0; ry <= 0; lx <= 0;
-                    state <= (fb_width == 0 || fb_height == 0 || vert_count == 0) ? FINISH : TILE_START_ROW;
+                    automatic logic [15:0] ntris = (mesh_tri_count != 16'd0) ? mesh_tri_count : vert_count[15:0];
+                    if (fb_width == 0 || fb_height == 0 || ntris == 0) state <= FINISH;
+                    else begin tri_idx <= 16'd0; total_tris <= ntris; v_word_idx <= 3'd0; state <= V_RD_REQ; end
                 end
-                TILE_START_ROW: begin
-                    tile_base_x <= tx;
-                    tile_base_y <= ty + {13'd0, ry};
-                    if (use_shader_shade && inst_count[15:0] == 16'd1) begin
-                        tile_disp_req <= 1'b1;
-                        state <= TILE_WAIT_SHADE;
-                    end else begin
-                        for (int i = 0; i < 8; i++) begin
-                            automatic logic [15:0] px = tx + 16'(i);
-                            automatic logic [15:0] py = ty + {13'd0, ry};
-                            if (inst_count[15:0] == 16'd2) begin
-                                automatic int signed dx = int'(px) - (int'(fb_width) >>> 1);
-                                automatic int signed dy = int'(py) - (int'(fb_height) >>> 1);
-                                automatic int signed manh = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
-                                latched_rgba[i] <= (manh < 36) ? {8'hFF, 8'd45, 8'd55, 8'd235} : 32'd0;
-                            end else if (inst_count[15:0] >= 16'd3) begin
-                                automatic logic in_band = (py >= 16'd44) && (py <= 16'd84) && (px >= 16'd16) && (px <= 16'd112);
-                                latched_rgba[i] <= in_band ? {8'h80, 8'd40, 8'd220, 8'd255} : 32'd0;
-                            end else begin
-                                latched_rgba[i] <= {8'hFF, 8'd45, px[7:0], py[7:0]};
-                            end
-                        end
-                        lx <= 3'd0;
-                        state <= Z_READ;
+                V_RD_REQ: begin
+                    sram_req <= 1'b1; sram_we <= 1'b0;
+                    sram_addr <= mesh_vbo_addr + ({2'd0, tri_idx} * 18'd6) + {15'd0, v_word_idx};
+                    state <= V_RD_LATCH;
+                end
+                V_RD_LATCH: state <= V_RD_CAP;
+                V_RD_CAP: begin
+                    automatic int vi = int'(v_word_idx >> 1);
+                    if (v_word_idx[0] == 1'b0) begin
+                        vx[vi] <= {16'd0, sram_rdata[15:0]};
+                        vy[vi] <= {16'd0, sram_rdata[31:16]};
+                        vz[vi] <= {16'd0, sram_rdata[47:32]};
+                    end else vcol[vi] <= sram_rdata[63:32];
+                    if (v_word_idx == 3'd5) state <= TRI_SETUP;
+                    else begin v_word_idx <= v_word_idx + 3'd1; state <= V_RD_REQ; end
+                end
+                TRI_SETUP: begin
+                    automatic logic signed [31:0] a2 = edge_fn(vx[0], vy[0], vx[1], vy[1], vx[2], vy[2]);
+                    automatic logic signed [31:0] minx = (vx[0] < vx[1]) ? ((vx[0] < vx[2]) ? vx[0] : vx[2]) : ((vx[1] < vx[2]) ? vx[1] : vx[2]);
+                    automatic logic signed [31:0] maxx = (vx[0] > vx[1]) ? ((vx[0] > vx[2]) ? vx[0] : vx[2]) : ((vx[1] > vx[2]) ? vx[1] : vx[2]);
+                    automatic logic signed [31:0] miny = (vy[0] < vy[1]) ? ((vy[0] < vy[2]) ? vy[0] : vy[2]) : ((vy[1] < vy[2]) ? vy[1] : vy[2]);
+                    automatic logic signed [31:0] maxy = (vy[0] > vy[1]) ? ((vy[0] > vy[2]) ? vy[0] : vy[2]) : ((vy[1] > vy[2]) ? vy[1] : vy[2]);
+                    area2 <= a2;
+                    if (a2 == 32'sd0 || maxx < 0 || maxy < 0 || minx >= int'(fb_width) || miny >= int'(fb_height)) state <= NEXT_TRI;
+                    else begin
+                        automatic logic [15:0] x0 = (minx < 0) ? 16'd0 : minx[15:0];
+                        automatic logic [15:0] y0 = (miny < 0) ? 16'd0 : miny[15:0];
+                        automatic logic [15:0] x1 = (maxx >= int'(fb_width))  ? (fb_width  - 16'd1) : maxx[15:0];
+                        automatic logic [15:0] y1 = (maxy >= int'(fb_height)) ? (fb_height - 16'd1) : maxy[15:0];
+                        min_tx <= {x0[15:3], 3'd0}; min_ty <= {y0[15:3], 3'd0};
+                        max_tx <= {x1[15:3], 3'd0}; max_ty <= {y1[15:3], 3'd0};
+                        tx <= {x0[15:3], 3'd0}; ty <= {y0[15:3], 3'd0};
+                        ry <= 3'd0; lx <= 3'd0; state <= TILE_START_ROW;
                     end
                 end
+                TILE_START_ROW: begin
+                    automatic logic [7:0] cov = 8'd0;
+                    tile_base_x <= tx; tile_base_y <= ty + {13'd0, ry};
+                    for (int i = 0; i < 8; i++) begin
+                        automatic logic signed [31:0] px = int'(tx) + i;
+                        automatic logic signed [31:0] py = int'(ty) + int'(ry);
+                        automatic logic signed [31:0] e0 = edge_fn(vx[1], vy[1], vx[2], vy[2], px, py);
+                        automatic logic signed [31:0] e1 = edge_fn(vx[2], vy[2], vx[0], vy[0], px, py);
+                        automatic logic signed [31:0] e2 = edge_fn(vx[0], vy[0], vx[1], vy[1], px, py);
+                        automatic logic hit = (px < int'(fb_width)) && (py < int'(fb_height)) &&
+                                              (((area2 > 0) && (e0 >= 0) && (e1 >= 0) && (e2 >= 0)) ||
+                                               ((area2 < 0) && (e0 <= 0) && (e1 <= 0) && (e2 <= 0)));
+                        cov[i] = hit;
+                        if (hit) begin
+                            automatic logic signed [63:0] z_num = (64'(e0) * 64'(vz[0])) + (64'(e1) * 64'(vz[1])) + (64'(e2) * 64'(vz[2]));
+                            automatic logic signed [63:0] z_interp = z_num / 64'(area2);
+                            lane_z[i] <= z_interp[15:0]; lane_col[i] <= vcol[0];
+                        end else begin lane_z[i] <= 16'hFFFF; lane_col[i] <= 32'd0; end
+                    end
+                    lane_cov <= cov;
+                    if (cov == 8'd0) begin lx <= 3'd7; state <= NEXT_LANE; end
+                    else if (use_shader_shade && inst_count[15:0] == 16'd1) begin tile_disp_req <= 1'b1; state <= TILE_WAIT_SHADE; end
+                    else begin lx <= 3'd0; state <= Z_READ; end
+                end
                 TILE_WAIT_SHADE: if (tile_disp_done) begin
-                    for (int i = 0; i < 8; i++) latched_rgba[i] <= tile_lane_rgba[i];
-                    lx <= 3'd0;
-                    state <= Z_READ;
+                    for (int i = 0; i < 8; i++) if (lane_cov[i]) lane_col[i] <= tile_lane_rgba[i];
+                    lx <= 3'd0; state <= Z_READ;
                 end
                 Z_READ: begin
                     automatic logic [15:0] px = tx + {13'd0, lx};
                     automatic logic [15:0] py = ty + {13'd0, ry};
-                    automatic logic [31:0] sc = latched_rgba[lx];
-                    if (px < fb_width && py < fb_height && sc[31:24] != 8'd0) begin
+                    automatic logic [31:0] sc = lane_col[lx];
+                    if (lane_cov[lx] && sc[31:24] != 8'd0) begin
                         automatic logic [31:0] pidx = (32'(py) * 32'(fb_width)) + 32'(px);
-                        cur_px <= px; cur_py <= py; cur_pidx <= pidx;
-                        if (inst_count[15:0] == 16'd2)      frag_z <= 16'h2000 + {1'b0, px[7:0], 7'd0};
-                        else if (inst_count[15:0] >= 16'd3) frag_z <= 16'h1000;
-                        else                                frag_z <= 16'h5000 + {4'd0, px[7:0], 4'd0};
+                        cur_px <= px; cur_py <= py; cur_pidx <= pidx; frag_z <= lane_z[lx];
                         sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h0E000 + pidx[17:0];
                         state <= Z_LATCH;
-                    end else begin
-                        state <= NEXT_LANE;
-                    end
+                    end else state <= NEXT_LANE;
                 end
                 Z_LATCH: state <= Z_WAIT;
                 Z_WAIT: begin
@@ -109,14 +161,12 @@ module tile_rasterizer (
                     if (frag_z < sz) begin
                         sram_req <= 1'b1; sram_we <= 1'b1; sram_addr <= 18'h0E000 + cur_pidx[17:0]; sram_wdata <= {48'd0, frag_z};
                         state <= C_READ;
-                    end else begin
-                        state <= NEXT_LANE;
-                    end
+                    end else state <= NEXT_LANE;
                 end
                 C_READ: begin sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h14000 + cur_pidx[17:0]; state <= C_LATCH; end
                 C_LATCH: state <= C_WAIT;
                 C_WAIT: begin
-                    automatic logic [31:0] sc = latched_rgba[lx];
+                    automatic logic [31:0] sc = lane_col[lx];
                     automatic logic [31:0] dc = sram_rdata[31:0];
                     automatic logic [7:0]  sa = sc[31:24];
                     if (sa == 8'hFF) final_rgba <= sc;
@@ -132,13 +182,17 @@ module tile_rasterizer (
                     if (lx == 3'd7) begin
                         if (ry == 3'd7) begin
                             ry <= 3'd0;
-                            if (tx + 16'd8 >= fb_width) begin
-                                tx <= 16'd0;
-                                if (ty + 16'd8 >= fb_height) state <= FINISH;
+                            if (tx >= max_tx) begin
+                                tx <= min_tx;
+                                if (ty >= max_ty) state <= NEXT_TRI;
                                 else begin ty <= ty + 16'd8; state <= TILE_START_ROW; end
                             end else begin tx <= tx + 16'd8; state <= TILE_START_ROW; end
                         end else begin ry <= ry + 3'd1; state <= TILE_START_ROW; end
                     end else begin lx <= lx + 3'd1; state <= Z_READ; end
+                end
+                NEXT_TRI: begin
+                    if (tri_idx + 16'd1 >= total_tris) state <= FINISH;
+                    else begin tri_idx <= tri_idx + 16'd1; v_word_idx <= 3'd0; state <= V_RD_REQ; end
                 end
                 FINISH: begin done <= 1; state <= IDLE; end
                 default: state <= IDLE;

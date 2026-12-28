@@ -207,6 +207,23 @@ public:
     }
     void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_RUN_SHADER, 0, cnt&0xF, pc)); }
     void enqueue_ddg_pass(uint32_t cnt, uint16_t mode=0) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DDG_DISPATCH, 0, mode, cnt)); }
+    struct Vertex {
+        uint16_t x, y, z;
+        uint16_t u, v;
+        uint32_t abgr;
+    };
+    void enqueue_bind_mesh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
+        std::vector<uint64_t> vbo_words;
+        vbo_words.reserve(verts.size() * 2);
+        for (const auto& vt : verts) {
+            vbo_words.push_back((uint64_t(vt.z) << 32) | (uint64_t(vt.y) << 16) | vt.x);
+            vbo_words.push_back((uint64_t(vt.abgr) << 32) | (uint64_t(vt.v) << 16) | vt.u);
+        }
+        enqueue_igdc_asset(vbo_words, sram_byte_offset);
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
+        cmd_.push_back(sram_byte_offset >> 3);
+        cmd_.push_back(verts.size() / 3);
+    }
     void enqueue_raster_draw(uint32_t verts, uint32_t inst=1) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0)); cmd_.push_back(verts); cmd_.push_back(inst); }
     void enqueue_raytrace_pass(uint32_t bounces=2) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0)); cmd_.push_back((uint64_t(h_)<<16)|w_); cmd_.push_back(bounces); }
     RenderTelemetry flush_and_present(std::vector<uint32_t>& rgba, uint32_t timeout=2000000) {

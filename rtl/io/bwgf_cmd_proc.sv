@@ -7,7 +7,7 @@ module bwgf_cmd_proc (
     output logic igdc_start, output logic [63:0] igdc_src_addr, output logic [31:0] igdc_dst_sram, output logic [23:0] igdc_comp_len, input logic igdc_done, input logic igdc_err,
     output logic ddg_start, output logic [15:0] ddg_mode, output logic [31:0] ddg_count, input logic ddg_done,
     output logic rt_start, output logic [15:0] rt_width, output logic [15:0] rt_height, output logic [31:0] rt_max_bounces, input logic rt_done, input logic [31:0] rt_ray_counter,
-    output logic rast_start, output logic [31:0] rast_vert_count, output logic [31:0] rast_inst_count, input logic rast_done,
+    output logic rast_start, output logic [31:0] rast_vert_count, output logic [31:0] rast_inst_count, output logic [17:0] mesh_vbo_addr, output logic [15:0] mesh_tri_count, input logic rast_done,
     output logic icache_we, output logic [9:0] icache_waddr, output logic [63:0] icache_wdata,
     output logic wave_start, output logic [9:0] wave_entry_pc, output logic [3:0] wave_count, input logic [7:0] active_cores, input logic wave_done, input logic wave_fault, input logic [31:0] wave_out_lo,
     output logic [63:0] fb_base_addr, output logic [15:0] fb_width, output logic [15:0] fb_height
