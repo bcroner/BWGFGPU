@@ -63,7 +63,7 @@ module bwgfgpu_top (
         .sram_raddr(ddg_sram_raddr), .sram_rdata(l1_sram_rdata), .sram_we(ddg_sram_we), .sram_waddr(ddg_sram_waddr), .sram_wdata(ddg_sram_wdata)
     );
     bvh_rt_unit u_rt (
-        .clk(clk), .rst_n(rst_n), .start(rt_start), .width(rt_width), .height(rt_height), .max_bounces(rt_max_bounces), .fb_base(fb_base_addr),
+        .clk(clk), .rst_n(rst_n), .start(rt_start), .width(rt_width), .height(rt_height), .max_bounces(rt_max_bounces), .mesh_vbo_addr(mesh_vbo_addr), .mesh_tri_count(mesh_tri_count), .fb_base(fb_base_addr),
         .done(rt_done), .ray_counter(rt_ray_counter), .sram_req(rt_sram_req), .sram_we(rt_sram_we), .sram_addr(rt_sram_raddr), .sram_wdata(rt_sram_wdata), .sram_rdata(l1_sram_rdata),
         .fb_wr_req(rt_fb_req), .fb_wr_addr(rt_fb_addr), .fb_wr_data(rt_fb_data), .fb_wr_ready(fb_wr_ready)
     );
