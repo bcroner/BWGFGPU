@@ -37,7 +37,7 @@ module tile_rasterizer (
 
     typedef enum logic [3:0] {
         IDLE, TILE_START_ROW, TILE_WAIT_SHADE,
-        Z_READ, Z_WAIT, C_READ, C_WAIT, ROP_BLEND_WRITE, NEXT_LANE, FINISH
+        Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, ROP_BLEND_WRITE, NEXT_LANE, FINISH
     } state_t;
 
     state_t state;
@@ -122,7 +122,9 @@ module tile_rasterizer (
                         sram_req  <= 1'b1;
                         sram_we   <= 1'b0;
                         sram_addr <= 18'h0E000 + pidx[17:0];
-                        state     <= Z_WAIT;
+                        state     <= Z_LATCH;
+                end
+                Z_LATCH: begin state <= Z_WAIT;
                     end else begin
                         state <= NEXT_LANE;
                     end
@@ -147,7 +149,9 @@ module tile_rasterizer (
                     sram_req  <= 1'b1;
                     sram_we   <= 1'b0;
                     sram_addr <= 18'h14000 + cur_pidx[17:0];
-                    state     <= C_WAIT;
+                    state     <= C_LATCH;
+                end
+                C_LATCH: begin state <= C_WAIT;
                 end
 
                 C_WAIT: begin
