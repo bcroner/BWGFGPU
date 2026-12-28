@@ -72,12 +72,13 @@ int main(int argc, char** argv) {
     }
 
     // 1. Allocate GEM Buffer Objects for Texture, Shader Binary, Floor VBO, and Hero Mesh VBO
-    DrmBwgfGemCreate tex_bo{64 * 64 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
+    DrmBwgfGemCreate tex_bo{64 * 64 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &tex_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &shd_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &floor_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &mesh_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &bvh_bo);
+    drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &pierce_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &back_fb);
 
     // Populate checkerboard texture GEM BO
@@ -122,6 +123,14 @@ int main(int argc, char** argv) {
     };
     drm.gem_write(bvh_bo.handle, bvh_nodes.data(), bvh_nodes.size() * 8);
 
+    // Intersecting 3D Cyan-Magenta Ribbon Triangle (Z=0x2E00 behind -> Z=0x1600 in front) to verify 0x20000 hardware Z-buffer
+    std::vector<uint64_t> pierce = {
+        pack_vtx_pos(36, 20, 0x2E00), pack_vtx_attr(0, 0, 0xFFFFD020),
+        pack_vtx_pos(92, 108, 0x1600), pack_vtx_attr(0, 0, 0xFFFF20E0),
+        pack_vtx_pos(28, 86, 0x2200), pack_vtx_attr(0, 0, 0xFF20F0FF)
+    };
+    drm.gem_write(pierce_bo.handle, pierce.data(), pierce.size() * 8);
+
     // 2. KMS Page-Flip CRTC to back_fb GEM BO before rendering
     DrmModePageFlip flip{back_fb.handle, 0};
     drm.ioctl(DrmIoctl::MODE_PAGE_FLIP, &flip);
@@ -142,7 +151,10 @@ int main(int argc, char** argv) {
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 1,
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 2
+        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 2,
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), pierce_bo.dma_paddr, (0x06000ULL << 32) | (pierce.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0C00, 1,
+        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 3, 3
     };
 
     DrmBwgfSubmit sub{cmds.data(), static_cast<uint32_t>(cmds.size()), 0};

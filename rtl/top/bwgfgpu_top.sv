@@ -23,17 +23,17 @@ module bwgfgpu_top (
     assign igdc_dma_valid = dma_rd_valid && dma_grant_igdc; assign cmd_dma_valid = dma_rd_valid && !dma_grant_igdc;
     assign fb_wr_req = rt_fb_req | rast_fb_req; assign fb_wr_addr = rt_fb_req ? rt_fb_addr : rast_fb_addr; assign fb_wr_data = rt_fb_req ? rt_fb_data : rast_fb_data;
 
-    logic [63:0] l1_sram [0:131071]; logic igdc_sram_we, ddg_sram_we;
+    logic [63:0] l1_sram [0:262143]; logic igdc_sram_we, ddg_sram_we;
     logic [17:0] igdc_sram_waddr, ddg_sram_waddr, ddg_sram_raddr, rt_sram_raddr, rast_sram_raddr; logic rast_sram_req, rast_sram_we, rt_sram_req, rt_sram_we; logic [63:0] rast_sram_wdata, rt_sram_wdata; logic [63:0] igdc_sram_wdata, ddg_sram_wdata, l1_sram_rdata;
     wire [17:0] active_raddr = shd_sram_req ? shd_sram_addr : ((u_rt.state != 0) ? rt_sram_raddr : ((u_raster.state != 0) ? rast_sram_raddr : ddg_sram_raddr));
 
     always_ff @(posedge clk) begin
-        if (igdc_sram_we) l1_sram[igdc_sram_waddr[16:0]] <= igdc_sram_wdata;
-        else if (ddg_sram_we) l1_sram[ddg_sram_waddr[16:0]] <= ddg_sram_wdata;
-        else if (shd_sram_we) l1_sram[shd_sram_addr[16:0]] <= shd_sram_wdata;
-        else if (rast_sram_we) l1_sram[rast_sram_raddr[16:0]] <= rast_sram_wdata;
-        else if (rt_sram_we) l1_sram[rt_sram_raddr[16:0]] <= rt_sram_wdata;
-        l1_sram_rdata <= l1_sram[active_raddr[16:0]];
+        if (igdc_sram_we) l1_sram[igdc_sram_waddr[17:0]] <= igdc_sram_wdata;
+        else if (ddg_sram_we) l1_sram[ddg_sram_waddr[17:0]] <= ddg_sram_wdata;
+        else if (shd_sram_we) l1_sram[shd_sram_addr[17:0]] <= shd_sram_wdata;
+        else if (rast_sram_we) l1_sram[rast_sram_raddr[17:0]] <= rast_sram_wdata;
+        else if (rt_sram_we) l1_sram[rt_sram_raddr[17:0]] <= rt_sram_wdata;
+        l1_sram_rdata <= l1_sram[active_raddr[17:0]];
     end
 
     bwgf_cmd_proc u_cmd_proc (

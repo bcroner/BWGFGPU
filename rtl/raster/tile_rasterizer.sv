@@ -35,7 +35,7 @@ module tile_rasterizer (
 );
 
     typedef enum logic [4:0] {
-        IDLE,
+        IDLE, Z_CLEAR,
         V_RD_REQ, V_RD_LATCH, V_RD_CAP, TRI_SETUP,
         TILE_START_ROW, TILE_WAIT_SHADE,
         Z_READ, Z_LATCH, Z_WAIT, C_READ, C_LATCH, C_WAIT, S_READ, S_LATCH, S_WAIT, ROP_BLEND_WRITE, NEXT_LANE,
@@ -56,7 +56,7 @@ module tile_rasterizer (
     logic [7:0]  lane_cov;
     logic [15:0] lane_z   [0:7];
     logic [31:0] lane_col [0:7];
-    logic [31:0] cur_pidx, final_rgba;
+    logic [31:0] cur_pidx, final_rgba, z_clr_idx;
 
     function automatic logic [7:0] alpha_blend_ch(input logic [7:0] src, input logic [7:0] dst, input logic [7:0] a);
         automatic logic [15:0] inv_a = 16'd255 - {8'd0, a};
@@ -90,7 +90,22 @@ module tile_rasterizer (
                 IDLE: if (start) begin
                     automatic logic [15:0] ntris = (mesh_tri_count != 16'd0) ? mesh_tri_count : vert_count[15:0];
                     if (fb_width == 0 || fb_height == 0 || ntris == 0) state <= FINISH;
-                    else begin tri_idx <= 16'd0; total_tris <= ntris; v_word_idx <= 3'd0; state <= V_RD_REQ; end
+                    else begin
+                        tri_idx <= 16'd0; total_tris <= ntris; v_word_idx <= 3'd0; z_clr_idx <= 32'd0;
+                        state <= (inst_count[15:0] == 16'd1) ? Z_CLEAR : V_RD_REQ;
+                    end
+                end
+                Z_CLEAR: begin
+                    automatic logic [31:0] total_px = 32'(fb_width) * 32'(fb_height);
+                    if (z_clr_idx >= total_px) begin
+                        state <= V_RD_REQ;
+                    end else begin
+                        sram_req   <= 1'b1;
+                        sram_we    <= 1'b1;
+                        sram_addr  <= 18'h20000 + z_clr_idx[17:0];
+                        sram_wdata <= 64'h0000_0000_0000_FFFF;
+                        z_clr_idx  <= z_clr_idx + 32'd1;
+                    end
                 end
                 V_RD_REQ: begin
                     sram_req <= 1'b1; sram_we <= 1'b0;
@@ -185,7 +200,7 @@ module tile_rasterizer (
                     if (lane_cov[lx] && sc[31:24] != 8'd0) begin
                         automatic logic [31:0] pidx = (32'(py) * 32'(fb_width)) + 32'(px);
                         cur_px <= px; cur_py <= py; cur_pidx <= pidx; frag_z <= lane_z[lx];
-                        sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h0E000 + pidx[17:0];
+                        sram_req <= 1'b1; sram_we <= 1'b0; sram_addr <= 18'h20000 + pidx[17:0];
                         state <= Z_LATCH;
                     end else state <= NEXT_LANE;
                 end
@@ -193,7 +208,7 @@ module tile_rasterizer (
                 Z_WAIT: begin
                     automatic logic [15:0] sz = (sram_rdata[15:0] == 16'd0) ? 16'hFFFF : sram_rdata[15:0];
                     if (frag_z < sz) begin
-                        sram_req <= 1'b1; sram_we <= 1'b1; sram_addr <= 18'h0E000 + cur_pidx[17:0]; sram_wdata <= {48'd0, frag_z};
+                        sram_req <= 1'b1; sram_we <= 1'b1; sram_addr <= 18'h20000 + cur_pidx[17:0]; sram_wdata <= {48'd0, frag_z};
                         state <= C_READ;
                     end else state <= NEXT_LANE;
                 end
