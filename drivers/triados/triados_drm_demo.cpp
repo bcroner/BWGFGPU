@@ -28,6 +28,15 @@ static uint64_t pack_bvh_max(uint8_t left_or_first, uint8_t right_or_count, uint
            (uint64_t(max_z) << 32) | (uint64_t(max_y) << 16) | max_x;
 }
 
+static std::vector<uint64_t> pack_bdb_raw(const std::vector<uint64_t>& raw) {
+    std::vector<uint64_t> out;
+    out.reserve(raw.size() + 2);
+    out.push_back((uint64_t(raw.size() * 8) << 32) | 0x42444231ULL); // "BDB1" header
+    out.push_back((uint64_t(raw.size()) << 16) | 0x0000ULL);          // Chunk type 0 = raw u64 words
+    out.insert(out.end(), raw.begin(), raw.end());
+    return out;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     Vbwgfgpu_top rtl;
@@ -79,7 +88,8 @@ int main(int argc, char** argv) {
             uint8_t r = chk ? 40 : 210, g = chk ? 190 : 80, b = chk ? 245 : 150;
             tex[y * 64 + x] = (0xFFU << 24) | (uint32_t(b) << 16) | (uint32_t(g) << 8) | r;
         }
-    drm.gem_write(tex_bo.handle, tex.data(), tex.size() * 8);
+    auto tex_bdb = pack_bdb_raw(tex);
+    drm.gem_write(tex_bo.handle, tex_bdb.data(), tex_bdb.size() * 8);
 
     // Compile & upload shaders/textured_tile.bwgsl into shader GEM BO
     std::ifstream ifs("shaders/textured_tile.bwgsl");
@@ -93,7 +103,8 @@ int main(int argc, char** argv) {
         pack_vtx_pos(110, 64, 0x2800), pack_vtx_attr(0, 0, 0xFF20FF20),
         pack_vtx_pos(18, 106, 0x1C00), pack_vtx_attr(0, 0, 0xFFFF4020)
     };
-    drm.gem_write(mesh_bo.handle, hero.data(), hero.size() * 8);
+    auto hero_bdb = pack_bdb_raw(hero);
+    drm.gem_write(mesh_bo.handle, hero_bdb.data(), hero_bdb.size() * 8);
 
     constexpr uint16_t UV = 63 << 8;
     std::vector<uint64_t> floor_vbo = {
@@ -104,14 +115,16 @@ int main(int argc, char** argv) {
         pack_vtx_pos(124, 120, 0x2800),pack_vtx_attr(UV, UV, 0xFFFFFFFF),
         pack_vtx_pos(4, 120, 0x2800),  pack_vtx_attr(0, UV, 0xFFFFFFFF)
     };
-    drm.gem_write(floor_bo.handle, floor_vbo.data(), floor_vbo.size() * 8);
+    auto floor_bdb = pack_bdb_raw(floor_vbo);
+    drm.gem_write(floor_bo.handle, floor_bdb.data(), floor_bdb.size() * 8);
 
     std::vector<uint64_t> bvh_nodes = {
         pack_bvh_min(14, 24, 0x1800), pack_bvh_max(1, 2, 114, 110, 0x2C00),
         pack_bvh_min(14, 24, 0x1800), pack_bvh_max(0, 0x80 | 2, 114, 80, 0x2C00),
         pack_bvh_min(14, 56, 0x1800), pack_bvh_max(2, 0x80 | 2, 114, 110, 0x2C00)
     };
-    drm.gem_write(bvh_bo.handle, bvh_nodes.data(), bvh_nodes.size() * 8);
+    auto bvh_bdb = pack_bdb_raw(bvh_nodes);
+    drm.gem_write(bvh_bo.handle, bvh_bdb.data(), bvh_bdb.size() * 8);
 
     // 2. KMS Page-Flip CRTC to back_fb GEM BO before rendering
     DrmModePageFlip flip{back_fb.handle, 0};
@@ -119,19 +132,19 @@ int main(int argc, char** argv) {
 
     // 3. Build userspace command ring batch: IGDC DMA -> DDG Tessellation -> 2-Bounce RT -> Shadow RT -> Rasterizer
     std::vector<uint64_t> cmds = {
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (4096 * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (tex_bdb.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), shd_bo.dma_paddr, ir.size(),
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero_bdb.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x1000 >> 3, 1,
         pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH,0, 4, 1), // Subdivide 1 -> 4 displaced tris at L1 0x04000 (word 0x0800)
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_bdb.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
         pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 2, // 2-bounce specular reflection
         pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 0, // 3D shadow mask
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), floor_bo.dma_paddr, (0x0000ULL << 32) | (floor_vbo.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), floor_bo.dma_paddr, (0x0000ULL << 32) | (floor_bdb.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0000, 2,
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 1,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_bdb.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
         pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 2
     };
@@ -139,7 +152,7 @@ int main(int argc, char** argv) {
     DrmBwgfSubmit sub{cmds.data(), static_cast<uint32_t>(cmds.size()), 0};
     drm.ioctl(DrmIoctl::BWGF_SUBMIT, &sub);
 
-    DrmBwgfWaitFence wait{sub.out_fence, 24'000'000, false};
+    DrmBwgfWaitFence wait{sub.out_fence, 64'000'000, false};
     if (drm.ioctl(DrmIoctl::BWGF_WAIT_FENCE, &wait) != 0) {
         std::fprintf(stderr, "TriadDrmDevice: fence %u timed out\n", sub.out_fence);
         return 2;
