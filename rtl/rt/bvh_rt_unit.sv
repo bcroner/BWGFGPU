@@ -190,7 +190,7 @@ module bvh_rt_unit (
                             rd_word <= 3'd0;
                             state   <= (r_or_cnt[6:0] == 7'd0) ? BVH_POP : TRI_RD_REQ;
                         end else begin
-                            if (bvh_sp < 6'd30) begin
+                            if (bvh_sp < 6'd30 && l_or_first != cur_node && r_or_cnt != cur_node) begin
                                 bvh_stack[bvh_sp[4:0]]        <= r_or_cnt;
                                 bvh_stack[5'(bvh_sp + 6'd1)] <= l_or_first;
                                 bvh_sp                   <= bvh_sp + 6'd2;
