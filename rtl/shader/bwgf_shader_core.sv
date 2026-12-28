@@ -32,7 +32,7 @@ module bwgf_shader_core (
 
     typedef enum logic [3:0] {
         IDLE, FETCH, DECODE_EXEC, MEM_WAIT,
-        TEX_RD00, TEX_WT00, TEX_RD10, TEX_WT10, TEX_RD01, TEX_WT01, TEX_RD11, TEX_WT11, TEX_BLEND,
+        TEX_RD00, TEX_WT00, TEX_RD10, TEX_WT10, TEX_RD01, TEX_WT01, TEX_RD11, TEX_WT11, TEX_BLEND, REFL_WAIT,
         WRITEBACK, HALTED
     } state_t;
 
@@ -41,7 +41,7 @@ module bwgf_shader_core (
     logic [17:0] tex_base;
     logic [5:0]  tx0, ty0, tx1, ty1;
     logic [7:0]  fx, fy;
-    logic [31:0] c00, c10, c01, c11;
+    logic [31:0] c00, c10, c01, c11, refl_tex;
 
     wire [7:0] op = ir[63:56], dst = ir[55:48], src0 = ir[47:40], src1 = ir[39:32];
     wire [31:0] imm32 = ir[31:0];
@@ -104,6 +104,15 @@ module bwgf_shader_core (
                         8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= 18'h04000 + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
+                        8'h44: begin // IR_REFL_BLEND: 75% src0 RGBA8 + 25% L1 SRAM reflection buffer at imm32 + py*128 + px
+                            automatic logic [6:0] r_px = vrf[src1][6:0];
+                            automatic logic [6:0] r_py = vrf[src1][22:16];
+                            refl_tex  <= vrf[src0][31:0];
+                            sram_req  <= 1'b1;
+                            sram_we   <= 1'b0;
+                            sram_addr <= imm32[17:0] + {4'd0, r_py, r_px};
+                            state     <= REFL_WAIT;
+                        end
                         8'h43: begin // IR_TEX_SAMPLE: 64x64 RGBA8 bilinear lookup at L1 0xC000 + imm32
                             automatic logic [31:0] u_q16 = vrf[src0][31:0];
                             automatic logic [31:0] v_q16 = vrf[src0][63:32];
@@ -121,6 +130,16 @@ module bwgf_shader_core (
                         8'h5F: begin out_v254 <= vrf[254]; state <= HALTED; end
                         default: begin wave_fault <= 1; state <= HALTED; end
                     endcase
+                end
+                REFL_WAIT: if (sram_grant) begin
+                    automatic logic [31:0] rf = sram_rdata[31:0];
+                    automatic logic [9:0] br = ({2'd0, refl_tex[7:0]}   * 10'd3 + {2'd0, rf[7:0]})   >> 2;
+                    automatic logic [9:0] bg = ({2'd0, refl_tex[15:8]}  * 10'd3 + {2'd0, rf[15:8]})  >> 2;
+                    automatic logic [9:0] bb = ({2'd0, refl_tex[23:16]} * 10'd3 + {2'd0, rf[23:16]}) >> 2;
+                    sram_req <= 1'b0;
+                    alu_res  <= {96'd0, refl_tex[31:24], bb[7:0], bg[7:0], br[7:0]};
+                    wb_en    <= 1'b1;
+                    state    <= WRITEBACK;
                 end
                 MEM_WAIT: if (sram_grant) begin
                     sram_req <= 0;
