@@ -98,6 +98,14 @@ module tile_rasterizer (
         return cnt;
     endfunction
 
+    function automatic logic [2:0] calc_mip_lod(input logic signed [31:0] du_q16);
+        automatic logic [31:0] adu = (du_q16 < 0) ? -du_q16 : du_q16;
+        if      (adu >= 32'h0008_0000) return 3'd3; // >= 8 texels/px -> 8x8 mip
+        else if (adu >= 32'h0004_0000) return 3'd2; // >= 4 texels/px -> 16x16 mip
+        else if (adu >= 32'h0002_0000) return 3'd1; // >= 2 texels/px -> 32x32 mip
+        else                           return 3'd0; // <  2 texels/px -> 64x64 base mip
+    endfunction
+
     function automatic logic [7:0] persp_interp_u8(input logic signed [63:0] w0, input logic signed [63:0] w1,
                                                    input logic signed [63:0] w2, input logic signed [63:0] wsum,
                                                    input logic [7:0] c0, input logic [7:0] c1, input logic [7:0] c2);
@@ -208,7 +216,9 @@ module tile_rasterizer (
                             automatic logic [7:0] ia = ia_msaa[7:0];
                             lane_z[i]         <= z_interp[15:0];
                             lane_col[i]       <= {ia, ib, ig, ir};
-                            tile_lane_uv[i]   <= {v_q16[31:0], u_q16[31:0]};
+                            automatic logic signed [31:0] du_step = (wsum != 0) ? ((64'(w_inv[1] - w_inv[0]) * 64'(vu_q16[1] - vu_q16[0])) / wsum) : 32'd0;
+                            automatic logic [2:0] lod = calc_mip_lod(du_step);
+                            tile_lane_uv[i]   <= {lod, 5'd0, v_q16[23:0], u_q16[31:0]};
                             tile_lane_vcol[i] <= {ia, ib, ig, ir};
                         end else begin
                             lane_z[i] <= 16'hFFFF; lane_col[i] <= 32'd0;

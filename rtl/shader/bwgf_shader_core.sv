@@ -39,6 +39,7 @@ module bwgf_shader_core (
     state_t state;
     logic [9:0] pc; logic [63:0] ir; logic [127:0] alu_res; logic wb_en;
     logic [17:0] tex_base;
+    logic [3:0]  tex_shift;
     logic [5:0]  tx0, ty0, tx1, ty1;
     logic [7:0]  fx, fy;
     logic [31:0] c00, c10, c01, c11, refl_tex;
@@ -133,13 +134,22 @@ module bwgf_shader_core (
                             sram_addr <= imm32[17:0] + {4'd0, r_py, r_px};
                             state     <= REFL_WAIT;
                         end
-                        8'h43: begin // IR_TEX_SAMPLE: 64x64 RGBA8 bilinear lookup at L1 0xC000 + imm32
-                            automatic logic [31:0] u_q16 = vrf[src0][31:0];
-                            automatic logic [31:0] v_q16 = vrf[src0][63:32];
-                            tex_base <= 18'h0C000 + imm32[17:0];
-                            tx0 <= u_q16[21:16]; ty0 <= v_q16[21:16];
-                            tx1 <= u_q16[21:16] + 6'd1; ty1 <= v_q16[21:16] + 6'd1;
-                            fx  <= u_q16[15:8];  fy  <= v_q16[15:8];
+                        8'h43: begin // IR_TEX_SAMPLE: Mipmapped 64x64->8x8 RGBA8 bilinear lookup at L1 0xC000 + imm32
+                            automatic logic [2:0]  lod   = vrf[src0][63:61];
+                            automatic logic [31:0] u_q16 = vrf[src0][31:0] >> lod;
+                            automatic logic [31:0] v_q16 = {8'd0, vrf[src0][55:32]} >> lod;
+                            automatic logic [5:0]  mask  = 6'h3F >> lod;
+                            automatic logic [17:0] mip_off = (lod == 3'd0) ? 18'h0000 :
+                                                             (lod == 3'd1) ? 18'h1000 :
+                                                             (lod == 3'd2) ? 18'h1400 : 18'h1500;
+                            tex_base <= 18'h0C000 + imm32[17:0] + mip_off;
+                            tex_shift <= 4'd6 - {1'b0, lod};
+                            tx0 <= u_q16[21:16] & mask;
+                            ty0 <= v_q16[21:16] & mask;
+                            tx1 <= (u_q16[21:16] + 6'd1) & mask;
+                            ty1 <= (v_q16[21:16] + 6'd1) & mask;
+                            fx  <= u_q16[15:8];
+                            fy  <= v_q16[15:8];
                             state <= TEX_RD00;
                         end
                         8'h50: begin alu_res <= ($signed(vrf[src0][31:0]) < $signed(vrf[src1][31:0])) ? 128'hFFFFFFFF : 128'd0; wb_en <= 1; state <= WRITEBACK; end
@@ -166,13 +176,13 @@ module bwgf_shader_core (
                     if (sram_we) begin sram_we <= 0; state <= FETCH; end
                     else begin alu_res <= {64'd0, sram_rdata}; wb_en <= 1; state <= WRITEBACK; end
                 end
-                TEX_RD00: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty0, tx0}; state <= TEX_WT00; end
+                TEX_RD00: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + (({12'd0, ty0} << tex_shift) + {12'd0, tx0}); state <= TEX_WT00; end
                 TEX_WT00: if (sram_grant) begin sram_req <= 0; c00 <= sram_rdata[31:0]; state <= TEX_RD10; end
-                TEX_RD10: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty0, tx1}; state <= TEX_WT10; end
+                TEX_RD10: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + (({12'd0, ty0} << tex_shift) + {12'd0, tx1}); state <= TEX_WT10; end
                 TEX_WT10: if (sram_grant) begin sram_req <= 0; c10 <= sram_rdata[31:0]; state <= TEX_RD01; end
-                TEX_RD01: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty1, tx0}; state <= TEX_WT01; end
+                TEX_RD01: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + (({12'd0, ty1} << tex_shift) + {12'd0, tx0}); state <= TEX_WT01; end
                 TEX_WT01: if (sram_grant) begin sram_req <= 0; c01 <= sram_rdata[31:0]; state <= TEX_RD11; end
-                TEX_RD11: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + {6'd0, ty1, tx1}; state <= TEX_WT11; end
+                TEX_RD11: begin sram_req <= 1; sram_we <= 0; sram_addr <= tex_base + (({12'd0, ty1} << tex_shift) + {12'd0, tx1}); state <= TEX_WT11; end
                 TEX_WT11: if (sram_grant) begin sram_req <= 0; c11 <= sram_rdata[31:0]; state <= TEX_BLEND; end
                 TEX_BLEND: begin
                     automatic logic [7:0] r = bilerp_ch(c00[7:0],   c10[7:0],   c01[7:0],   c11[7:0],   fx, fy);

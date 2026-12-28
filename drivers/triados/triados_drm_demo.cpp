@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     }
 
     // 1. Allocate GEM Buffer Objects for Texture, Shader Binary, Floor VBO, and Hero Mesh VBO
-    DrmBwgfGemCreate tex_bo{64 * 64 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
+    DrmBwgfGemCreate tex_bo{5440 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, bvh_bo{6 * 8}, back_fb{W * H * 4};
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &tex_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &shd_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &floor_bo);
@@ -81,14 +81,31 @@ int main(int argc, char** argv) {
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &pierce_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &back_fb);
 
-    // Populate checkerboard texture GEM BO
-    std::vector<uint64_t> tex(4096);
+    // Populate 4-level box-filtered mipmap pyramid (64x64 + 32x32 + 16x16 + 8x8 = 5440 texels)
+    std::vector<uint64_t> tex(5440);
     for (uint32_t y = 0; y < 64; ++y)
         for (uint32_t x = 0; x < 64; ++x) {
             bool chk = (((x >> 3) ^ (y >> 3)) & 1) != 0;
             uint8_t r = chk ? 40 : 210, g = chk ? 190 : 80, b = chk ? 245 : 150;
             tex[y * 64 + x] = (0xFFU << 24) | (uint32_t(b) << 16) | (uint32_t(g) << 8) | r;
         }
+    uint32_t src_off = 0, dst_off = 4096;
+    for (uint32_t sz = 32; sz >= 8; sz >>= 1) {
+        uint32_t psz = sz << 1;
+        for (uint32_t y = 0; y < sz; ++y)
+            for (uint32_t x = 0; x < sz; ++x) {
+                uint32_t c00 = uint32_t(tex[src_off + (y*2)*psz + (x*2)]);
+                uint32_t c10 = uint32_t(tex[src_off + (y*2)*psz + (x*2+1)]);
+                uint32_t c01 = uint32_t(tex[src_off + (y*2+1)*psz + (x*2)]);
+                uint32_t c11 = uint32_t(tex[src_off + (y*2+1)*psz + (x*2+1)]);
+                uint8_t r = ((c00&0xFF) + (c10&0xFF) + (c01&0xFF) + (c11&0xFF)) >> 2;
+                uint8_t g = (((c00>>8)&0xFF) + ((c10>>8)&0xFF) + ((c01>>8)&0xFF) + ((c11>>8)&0xFF)) >> 2;
+                uint8_t b = (((c00>>16)&0xFF) + ((c10>>16)&0xFF) + ((c01>>16)&0xFF) + ((c11>>16)&0xFF)) >> 2;
+                tex[dst_off + y * sz + x] = (0xFFU << 24) | (uint32_t(b) << 16) | (uint32_t(g) << 8) | r;
+            }
+        src_off = dst_off;
+        dst_off += sz * sz;
+    }
     drm.gem_write(tex_bo.handle, tex.data(), tex.size() * 8);
 
     // Compile & upload shaders/textured_tile.bwgsl into shader GEM BO
@@ -137,7 +154,7 @@ int main(int argc, char** argv) {
 
     // 3. Build userspace command ring batch: IGDC DMA -> DDG Tessellation -> 2-Bounce RT -> Shadow RT -> Rasterizer
     std::vector<uint64_t> cmds = {
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (4096 * 8),
+        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (5440 * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), shd_bo.dma_paddr, ir.size(),
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x1000 >> 3, 1,
