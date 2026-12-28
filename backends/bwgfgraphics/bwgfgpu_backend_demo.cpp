@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     gpu.enqueue_raster_draw(3, 3); // Pass 3: 50% SRC_ALPHA gold translucent HUD overlay (Z = 0x1000)
 
     std::vector<uint32_t> fb;
-    RenderTelemetry stats = gpu.flush_and_present(fb, 4'000'000);
+    RenderTelemetry stats = gpu.flush_and_present(fb, 12'000'000);
     std::printf("[BWGFGPU 3-Layer Z-Cull + Alpha Blend] Fence=%u | Cycles=%u\n", stats.completed_fence, stats.core_cycles);
 
     FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");

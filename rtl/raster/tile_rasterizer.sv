@@ -146,7 +146,7 @@ module tile_rasterizer (
                 C_READ: begin
                     sram_req  <= 1'b1;
                     sram_we   <= 1'b0;
-                    sram_addr <= 18'h0F000 + cur_pidx[17:0];
+                    sram_addr <= 18'h14000 + cur_pidx[17:0];
                     state     <= C_WAIT;
                 end
 
@@ -169,7 +169,7 @@ module tile_rasterizer (
                     // Write blended color to both L1 Color Cache (0xF000) and Host Framebuffer
                     sram_req   <= 1'b1;
                     sram_we    <= 1'b1;
-                    sram_addr  <= 18'h0F000 + cur_pidx[17:0];
+                    sram_addr  <= 18'h14000 + cur_pidx[17:0];
                     sram_wdata <= {32'd0, final_rgba};
 
                     fb_wr_req  <= 1'b1;
