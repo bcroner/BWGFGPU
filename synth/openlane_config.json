@@ -1,0 +1,20 @@
+{
+  "DESIGN_NAME": "bwgfgpu_top",
+  "VERILOG_FILES": [
+    "dir::../rtl/io/bwgf_cmd_proc.sv",
+    "dir::../rtl/mem/igdc_dma_decoder.sv",
+    "dir::../rtl/ddg/ddg_core.sv",
+    "dir::../rtl/rt/bvh_rt_unit.sv",
+    "dir::../rtl/raster/tile_rasterizer.sv",
+    "dir::../rtl/shader/bwgf_shader_core.sv",
+    "dir::../rtl/shader/bwgf_wavefront_sched.sv",
+    "dir::../rtl/display/bwgf_hdmi_phy.sv",
+    "dir::../rtl/audio/bwgf_av_dma_engine.sv",
+    "dir::../rtl/top/bwgfgpu_top.sv"
+  ],
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 6.0,
+  "FP_SIZING": "relative",
+  "FP_CORE_UTIL": 45,
+  "PL_TARGET_DENSITY": 0.50
+}

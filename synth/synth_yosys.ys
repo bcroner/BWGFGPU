@@ -1,0 +1,17 @@
+# BWGFGPU Open-Source Yosys Synthesis Script (v1.7.0)
+read_verilog -sv rtl/io/bwgf_cmd_proc.sv
+read_verilog -sv rtl/mem/igdc_dma_decoder.sv
+read_verilog -sv rtl/ddg/ddg_core.sv
+read_verilog -sv rtl/rt/bvh_rt_unit.sv
+read_verilog -sv rtl/raster/tile_rasterizer.sv
+read_verilog -sv rtl/shader/bwgf_shader_core.sv
+read_verilog -sv rtl/shader/bwgf_wavefront_sched.sv
+read_verilog -sv rtl/display/bwgf_hdmi_phy.sv
+read_verilog -sv rtl/audio/bwgf_av_dma_engine.sv
+read_verilog -sv rtl/top/bwgfgpu_top.sv
+
+hierarchy -check -top bwgfgpu_top
+proc; opt; fsm; opt; memory -nomap; opt
+techmap; opt
+stat -top bwgfgpu_top
+write_json obj_dir/bwgfgpu_top_synth.json
