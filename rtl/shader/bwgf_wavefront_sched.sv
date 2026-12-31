@@ -14,11 +14,18 @@ module bwgf_wavefront_sched #(
     input  logic [9:0]  entry_pc,
     input  logic [3:0]  wave_count,
     output logic        all_done,
-    output logic        any_fault,
+    output logic        any_fault,       // one-cycle pulse when a dispatch or span ends with a fault
     output logic [7:0]  active_mask,
     output logic [127:0] core0_v254,
 
+    input  logic [15:0] render_w,
+    input  logic [15:0] win_x,
+    input  logic [15:0] win_y,
+    input  logic [15:0] fb_width,
+    input  logic [15:0] fb_height,
+
     input  logic        tile_disp_req,
+    input  logic [9:0]  tile_entry_pc,
     input  logic [15:0] tile_base_x,
     input  logic [15:0] tile_base_y,
     input  logic [63:0] tile_lane_uv [0:7],
@@ -38,7 +45,6 @@ module bwgf_wavefront_sched #(
     logic [17:0] core_sram_addr [0:NUM_CORES-1];
     logic [63:0] core_sram_wdata [0:NUM_CORES-1];
     logic [127:0] core_out_v254 [0:NUM_CORES-1];
-    logic [127:0] core_out_v255 [0:NUM_CORES-1];
 
     logic        busy, tile_disp_busy;
     logic [3:0]  waves_rem;
@@ -92,7 +98,10 @@ module bwgf_wavefront_sched #(
                 .icache_wdata  (icache_wdata),
                 .wave_start    (core_start[g]),
                 .entry_pc      (latched_pc),
-                .init_v250     ({96'd0, tile_base_y, lane_x}),
+                .init_v250     ({64'd0, tile_base_y + win_y, lane_x + win_x, tile_base_y, lane_x}),
+                .render_w      (render_w),
+                .fb_width      (fb_width),
+                .fb_height     (fb_height),
                 .init_v251     (init_uv),
                 .init_v252     (init_vc),
                 .wave_done     (core_done[g]),
@@ -117,10 +126,10 @@ module bwgf_wavefront_sched #(
             busy <= 0; tile_disp_busy <= 0; all_done <= 0; tile_disp_done <= 0;
             any_fault <= 0; waves_rem <= 0; latched_pc <= 0; core_start <= 0; core_done_mask <= 0;
         end else begin
-            all_done <= 0; tile_disp_done <= 0; core_start <= 0;
+            all_done <= 0; tile_disp_done <= 0; core_start <= 0; any_fault <= 0;
             if (tile_disp_req && !busy && !tile_disp_busy) begin
                 tile_disp_busy <= 1'b1;
-                latched_pc     <= 10'd0;
+                latched_pc     <= tile_entry_pc;
                 core_done_mask <= 8'd0;
                 core_start     <= 8'hFF;
             end else if (tile_disp_busy && (core_start == 8'd0)) begin
@@ -128,18 +137,19 @@ module bwgf_wavefront_sched #(
                 if (&(core_done_mask | core_done)) begin
                     tile_disp_busy <= 1'b0;
                     tile_disp_done <= 1'b1;
+                    any_fault      <= |core_fault;
                 end
             end else if (dispatch_start && !busy) begin
                 if (wave_count == 4'd0) all_done <= 1'b1;
                 else begin
-                    busy <= 1'b1; any_fault <= 1'b0; latched_pc <= entry_pc;
+                    busy <= 1'b1; latched_pc <= entry_pc;
                     waves_rem <= wave_count; core_done_mask <= 8'd0; core_start <= 8'hFF;
                 end
-            end else if (busy) begin
-                if (|core_fault) begin any_fault <= 1'b1; busy <= 1'b0; all_done <= 1'b1; end
-                else core_done_mask <= core_done_mask | core_done;
-                if (&(core_done_mask | core_done)) begin
-                    if (waves_rem <= 4'd1) begin busy <= 1'b0; all_done <= 1'b1; end
+            end else if (busy && (core_start == 8'd0)) begin
+                core_done_mask <= core_done_mask | core_done;
+                if (&(core_done_mask | core_done)) begin          // every core has stopped
+                    any_fault <= |core_fault;
+                    if (waves_rem <= 4'd1 || (|core_fault)) begin busy <= 1'b0; all_done <= 1'b1; end
                     else begin waves_rem <= waves_rem - 4'd1; core_done_mask <= 8'd0; core_start <= 8'hFF; end
                 end
             end

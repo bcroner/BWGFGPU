@@ -1,106 +1,74 @@
-#include <cstdio>
-#include <cstdint>
-#include <vector>
-#include <unordered_map>
-#include "Vbwgfgpu_top.h"
-#include "verilated.h"
+// Top-level smoke test through raw ring packets: asset DMA, half-edge curvature, shader readback,
+// BVH ray tracing. Writes bwgfgpu_out.ppm and exits non-zero if any result is wrong.
+#include <cmath>
 #include "../rtl/bwgf_isa.hpp"
+#include "../tools/bwgsl_asm.hpp"
+#include "sim_harness.hpp"
 
 using namespace bwgf::hw;
-
-static constexpr uint64_t pack_i32(int32_t lo, int32_t hi) {
-    return (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32) | static_cast<uint32_t>(lo);
-}
+using bwgf::gpu::BWGFGPUAdapter;
+namespace sram = bwgf::gpu::sram;
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    Vbwgfgpu_top top;
-
-    std::unordered_map<uint64_t, uint64_t> host_mem;
+    bwgf::sim::GpuSim sim;
     constexpr uint32_t W = 128, H = 128;
-    constexpr uint64_t RING_ADDR = 0x1000'0000ULL;
-    constexpr uint64_t DDG_ADDR  = 0x2000'0000ULL;
-    constexpr uint64_t BVH_ADDR  = 0x2100'0000ULL;
-    constexpr uint64_t TRI_ADDR  = 0x2200'0000ULL;
-    constexpr uint64_t SHD_ADDR  = 0x2500'0000ULL;
-    constexpr uint64_t FB_ADDR   = 0x3000'0000ULL;
+    constexpr uint64_t RING = 0x1000'0000, DATA = 0x2000'0000, FB = 0x3000'0000;
 
-    // 1. DDG Half-Edge asset
-    host_mem[DDG_ADDR + 0]  = (0x00ULL << 56) | 205887ULL;
-    host_mem[DDG_ADDR + 8]  = (0x01ULL << 56) | (3ULL << 48) | 102943ULL;
-    host_mem[DDG_ADDR + 16] = (0x00ULL << 56) | 411775ULL;
-
-    // 2. BVH Node 0 (Root Leaf covering [-1.2, 1.2] in Q16.16, 2 triangles starting at index 0)
-    host_mem[BVH_ADDR + 0]  = pack_i32(-78643, -78643);
-    host_mem[BVH_ADDR + 8]  = pack_i32( 78643,  78643);
-    host_mem[BVH_ADDR + 16] = (static_cast<uint64_t>(static_cast<uint32_t>(-65536)) << 32) | (2ULL << 16) | 0ULL;
-
-    // 3. Two 3D Triangles forming a diamond/quad in Q16.16 (0xA000 SRAM word offset = byte 0x50000)
-    // Tri 0: (-0.65, -0.55, 0.2), (0.65, -0.55, 0.2), (0.0, 0.70, 0.2)
-    host_mem[TRI_ADDR + 0]  = pack_i32(-42598, -36045);
-    host_mem[TRI_ADDR + 8]  = pack_i32( 13107,  42598);
-    host_mem[TRI_ADDR + 16] = pack_i32(-36045,  13107);
-    host_mem[TRI_ADDR + 24] = pack_i32(     0,  45875);
-    // Tri 1: (-0.65, 0.55, 0.2), (0.0, -0.70, 0.2), (0.65, 0.55, 0.2)
-    host_mem[TRI_ADDR + 48] = pack_i32(-42598,  36045);
-    host_mem[TRI_ADDR + 56] = pack_i32( 13107,      0);
-    host_mem[TRI_ADDR + 64] = pack_i32(-45875,  13107);
-    host_mem[TRI_ADDR + 72] = pack_i32( 42598,  36045);
-
-    // 4. bwgf_ir Shader Program
-    std::vector<uint64_t> shader = {
-        encode_ir(IrOpcode::IR_MOV, 1, 0, 1, 0),
-        encode_ir(IrOpcode::IR_DDG_GAUSS_K, REG_FRAG_OR_PAYLOAD, 1, 0, 0),
-        encode_ir(IrOpcode::IR_HALT, 0, 0, 0, 0)
+    std::vector<uint64_t> ring;
+    uint64_t cursor = DATA;
+    auto load = [&](const std::vector<uint64_t>& w, uint64_t word) {
+        sim.mem.write(cursor, w.data(), w.size() * 8);
+        ring.insert(ring.end(), {pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, ASSET_RAW, 0), cursor, (word * 8) << 32 | w.size() * 8});
+        cursor += w.size() * 8;
     };
-    for (size_t i = 0; i < shader.size(); ++i) host_mem[SHD_ADDR + i * 8] = shader[i];
 
-    // 5. Command Ring Buffer (IGDC decode DDG + BVH + Triangles -> DDG -> Shader -> BVH RayTrace -> Fence)
-    std::vector<uint64_t> ring = {
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), DDG_ADDR, (0x00000ULL << 32) | 24ULL,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), BVH_ADDR, (0x40000ULL << 32) | 24ULL,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), TRI_ADDR, (0x50000ULL << 32) | 96ULL,
-        pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH, 0, 0, 5),
-        pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), SHD_ADDR, shader.size(),
-        pack_cmd_header(CmdOpcode::CMD_RUN_SHADER, 0, 0, 0),
-        pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0), (static_cast<uint64_t>(H) << 16) | W, 2ULL,
-        pack_cmd_header(CmdOpcode::CMD_FENCE, 0, 0, 0xCAFEBABE)
-    };
-    for (size_t i = 0; i < ring.size(); ++i) host_mem[RING_ADDR + i * 8] = ring[i];
+    // 1. Curvature of a unit cube: every corner has an angle defect of pi/2
+    std::vector<std::array<float, 3>> p;
+    for (int i = 0; i < 8; ++i) p.push_back({float(i & 1), float(i >> 1 & 1), float(i >> 2 & 1)});
+    const auto he = bwgf::gpu::build_halfedge_mesh(p, {{0,2,3},{0,3,1},{4,5,7},{4,7,6},{0,1,5},{0,5,4},{2,6,7},{2,7,3},{0,4,6},{0,6,2},{1,3,7},{1,7,5}});
+    load(he.vertices, sram::DDG_VERTS);
+    load(he.halfedges, sram::DDG_HALFEDGES);
+    ring.insert(ring.end(), {pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH, 2, DDG_GAUSS_MEAN, 8), sram::DDG_VERTS, sram::DDG_HALFEDGES});
 
-    auto tick = [&]() {
-        top.clk = 0; top.eval(); top.dma_rd_valid = 0;
-        if (top.dma_rd_req) { top.dma_rd_valid = 1; top.dma_rd_data = host_mem[top.dma_rd_addr]; }
-        if (top.fb_wr_req && top.fb_wr_ready) host_mem[top.fb_wr_addr] = top.fb_wr_data;
-        top.clk = 1; top.eval();
-    };
-    auto mmio_write = [&](MmioReg r, uint32_t v) { top.mmio_valid=1; top.mmio_we=1; top.mmio_addr=uint16_t(r); top.mmio_wdata=v; tick(); top.mmio_valid=0; top.mmio_we=0; };
-    auto mmio_read  = [&](MmioReg r) -> uint32_t { top.mmio_valid=1; top.mmio_we=0; top.mmio_addr=uint16_t(r); top.eval(); uint32_t v=top.mmio_rdata; top.mmio_valid=0; return v; };
+    // 2. A shader reads K(0) back
+    const auto shader = bwgf::asm_ir::assemble_bwgsl("MOV v0, 0\nDDG_GAUSS_K FragColor, v0\nHALT\n");
+    sim.mem.write(cursor, shader.data(), shader.size() * 8);
+    ring.insert(ring.end(), {pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), cursor, shader.size()});
+    cursor += shader.size() * 8;
+    ring.push_back(pack_cmd_header(CmdOpcode::CMD_RUN_SHADER, 0, 1, 0));
 
-    top.rst_n = 0; top.fb_wr_ready = 1;
-    for (int i = 0; i < 4; ++i) tick();
-    top.rst_n = 1; tick();
+    // 3. Ray trace an octahedron facing the camera through its BVH
+    const std::vector<BWGFGPUAdapter::Vertex> gem = {
+        {64, 64, 0x1800, 0, 0, 0xFF3030F0}, {64, 14, 0x2400, 0, 0, 0xFF3030F0}, {114, 64, 0x2400, 0, 0, 0xFF3030F0},
+        {64, 64, 0x1800, 0, 0, 0xFF30F030}, {114, 64, 0x2400, 0, 0, 0xFF30F030}, {64, 114, 0x2400, 0, 0, 0xFF30F030},
+        {64, 64, 0x1800, 0, 0, 0xFFF08030}, {64, 114, 0x2400, 0, 0, 0xFFF08030}, {14, 64, 0x2400, 0, 0, 0xFFF08030},
+        {64, 64, 0x1800, 0, 0, 0xFF30D0F0}, {14, 64, 0x2400, 0, 0, 0xFF30D0F0}, {64, 14, 0x2400, 0, 0, 0xFF30D0F0}};
+    const auto bvh = BWGFGPUAdapter::build_sah_bvh(gem);
+    std::vector<uint64_t> vbo;
+    for (const auto& v : bvh.ordered_verts) { vbo.push_back(uint64_t(v.z) << 32 | uint64_t(v.y) << 16 | v.x); vbo.push_back(uint64_t(v.abgr) << 32); }
+    load(vbo, sram::VBO);
+    load(bvh.bvh_nodes, sram::BVH);
+    ring.insert(ring.end(), {pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 0, 0), sram::VBO, gem.size() / 3,
+                             pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS, 2, TRACE_FROM_CAMERA, 0), uint64_t(H) << 16 | W, 2ULL,
+                             pack_cmd_header(CmdOpcode::CMD_FENCE, 0, 0, 0xCAFEBABE)});
+    sim.mem.write(RING, ring.data(), ring.size() * 8);
 
-    mmio_write(MmioReg::RING_BASE_LO, uint32_t(RING_ADDR));
-    mmio_write(MmioReg::RING_SIZE, 64);
-    mmio_write(MmioReg::FB_BASE_LO, uint32_t(FB_ADDR));
-    mmio_write(MmioReg::FB_DIMS, (H << 16) | W);
-    mmio_write(MmioReg::GPU_CTRL, 0x1);
-    mmio_write(MmioReg::RING_TAIL, uint32_t(ring.size()));
+    auto wr = [&](MmioReg r, uint32_t v) { sim.mmio_write(uint32_t(r), v); };
+    auto rd = [&](MmioReg r) { return sim.mmio_read(uint32_t(r)); };
+    wr(MmioReg::RING_BASE_LO, uint32_t(RING)); wr(MmioReg::RING_SIZE, 64);
+    wr(MmioReg::FB_BASE_LO, uint32_t(FB)); wr(MmioReg::FB_DIMS, H << 16 | W);
+    wr(MmioReg::GPU_CTRL, 1); wr(MmioReg::RING_TAIL, uint32_t(ring.size()));
+    for (int c = 0; c < 8'000'000 && rd(MmioReg::FENCE_VALUE) != 0xCAFEBABE; ++c) sim.tick();
 
-    for (int c = 0; c < 600000; ++c) { tick(); if (mmio_read(MmioReg::FENCE_VALUE) == 0xCAFEBABE) break; }
-
-    uint32_t k0 = mmio_read(MmioReg::SHADER_OUT_LO);
-    printf("Fence: 0x%08X | Shader DDG K_0: %u (%.4f rad) | BVH Rays: %u | Cycles: %u\n",
-           mmio_read(MmioReg::FENCE_VALUE), k0, k0 / 65536.0, mmio_read(MmioReg::PERF_RAYS), mmio_read(MmioReg::PERF_CYCLES));
-
-    FILE* fp = fopen("bwgfgpu_out.ppm", "wb");
-    fprintf(fp, "P6\n%u %u\n255\n", W, H);
-    for (uint32_t i = 0; i < W * H; ++i) {
-        uint32_t rgba = uint32_t(host_mem[FB_ADDR + i * 4]);
-        uint8_t rgb[3] = { uint8_t(rgba & 0xFF), uint8_t((rgba >> 8) & 0xFF), uint8_t((rgba >> 16) & 0xFF) };
-        fwrite(rgb, 1, 3, fp);
-    }
-    fclose(fp);
-    return 0;
+    const double k0 = int32_t(rd(MmioReg::SHADER_OUT_LO)) / 65536.0;
+    std::vector<uint32_t> fb(W * H);
+    sim.mem.read(FB, fb.data(), fb.size() * 4);
+    bwgf::sim::write_ppm("bwgfgpu_out.ppm", fb, W, H);
+    const uint32_t red = fb[40 * W + 80];
+    const bool drawn = (red & 0xFF) > 100 && (red & 0xFF) > (red >> 8 & 0xFF) + 50 && fb[0] == 0xFF6E381C;    // red facet lit by reflected sky, sky corner
+    const bool ok = rd(MmioReg::FENCE_VALUE) == 0xCAFEBABE && std::fabs(k0 - M_PI / 2) < 1e-3 && drawn && (rd(MmioReg::IRQ_STATUS) & IRQ_ERRORS) == 0;
+    std::printf("Fence 0x%08X | K(cube corner) = %.5f rad (pi/2 = %.5f) | rays %u | cycles %u | %s\n",
+                rd(MmioReg::FENCE_VALUE), k0, M_PI / 2, rd(MmioReg::PERF_RAYS), rd(MmioReg::PERF_CYCLES), ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }

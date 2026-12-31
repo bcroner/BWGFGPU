@@ -1,98 +1,66 @@
-#include <cstdio>
-#include <cstring>
+// BWGFGraphics adapter demo: one 256x256 frame, drawn as four 128x128 windows, using ray-traced
+// reflections and shadows, a textured and shaded floor, GPU tessellation, instancing and blending.
+// Writes engine_bwgfgpu_frame.ppm; exits non-zero if the frame is not what it should be.
 #include <fstream>
-#include <sstream>
-#include <unordered_map>
-#include "Vbwgfgpu_top.h"
-#include "verilated.h"
 #include "../../include/BWGFGraphics/BWGFGPUAdapter.hpp"
+#include "../../tb/sim_harness.hpp"
 
 using namespace bwgf::gpu;
+using A = BWGFGPUAdapter;
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    Vbwgfgpu_top rtl;
-    std::unordered_map<uint64_t, uint64_t> ram;
-    auto tick = [&]() {
-        rtl.clk = 0; rtl.eval(); rtl.dma_rd_valid = 0;
-        if (rtl.dma_rd_req) { rtl.dma_rd_valid = 1; rtl.dma_rd_data = ram[rtl.dma_rd_addr]; }
-        if (rtl.fb_wr_req && rtl.fb_wr_ready) ram[rtl.fb_wr_addr] = rtl.fb_wr_data;
-        rtl.clk = 1; rtl.eval();
-    };
-    rtl.rst_n = 0; rtl.fb_wr_ready = 1;
-    for (int i = 0; i < 4; ++i) tick();
-    rtl.rst_n = 1; tick();
-
-    HardwareBus bus {
-        .mmio_write = [&](uint32_t o, uint32_t v) { rtl.mmio_valid=1; rtl.mmio_we=1; rtl.mmio_addr=o&0xFFF; rtl.mmio_wdata=v; tick(); rtl.mmio_valid=0; rtl.mmio_we=0; },
-        .mmio_read = [&](uint32_t o) -> uint32_t { rtl.mmio_valid=1; rtl.mmio_we=0; rtl.mmio_addr=o&0xFFF; rtl.eval(); uint32_t v=rtl.mmio_rdata; rtl.mmio_valid=0; return v; },
-        .dma_write = [&](uint64_t a, const void* s, size_t n) {
-            for (size_t i = 0; i < n; i += 8) { uint64_t w=0; std::memcpy(&w, static_cast<const uint8_t*>(s)+i, std::min<size_t>(8, n-i)); ram[a+i]=w; }
-        },
-        .dma_read = [&](uint64_t a, void* d, size_t n) {
-            if (a >= 0x30000000ULL) { for (size_t i = 0; i < n; i += 4) { uint32_t px = uint32_t(ram[a+i]); std::memcpy(static_cast<uint8_t*>(d)+i, &px, 4); } }
-            else { for (size_t i = 0; i < n; i += 8) { uint64_t w=ram[a+i]; std::memcpy(static_cast<uint8_t*>(d)+i, &w, std::min<size_t>(8, n-i)); } }
-        },
-        .advance_clock = [&](uint32_t n) { for (uint32_t i = 0; i < n; ++i) tick(); }
-    };
-
-    constexpr uint16_t W = 128, H = 128;
-    BWGFGPUAdapter gpu(bus);
+    bwgf::sim::GpuSim sim(/*read latency*/ 6);
+    constexpr uint16_t W = 256, H = 256;
+    A gpu(sim.bus<HardwareBus>());
     if (!gpu.initialize(W, H)) return 1;
 
-    std::vector<uint64_t> tex_words;
-    tex_words.reserve(4096);
-    for (uint32_t y = 0; y < 64; ++y) {
-        for (uint32_t x = 0; x < 64; ++x) {
-            bool chk = (((x >> 3) ^ (y >> 3)) & 1) != 0;
-            uint8_t r = chk ? uint8_t(30 + x * 3) : uint8_t(220 - y * 2);
-            uint8_t g = chk ? uint8_t(200 - y * 2) : uint8_t(60 + x * 2);
-            uint8_t b = chk ? uint8_t(245) : uint8_t(140 + ((x + y) >> 1));
-            tex_words.push_back((0xFFU << 24) | (uint32_t(b) << 16) | (uint32_t(g) << 8) | r);
+    std::vector<uint64_t> texture;                                  // 64x64 checker plus three box-filtered mip levels
+    for (uint32_t size = 64, src = 0; size >= 8; size /= 2) {
+        const uint32_t next = uint32_t(texture.size());
+        for (uint32_t y = 0; y < size; ++y) for (uint32_t x = 0; x < size; ++x) {
+            uint32_t px = 0xFF000000;
+            if (size == 64) { const bool c = ((x >> 3) ^ (y >> 3)) & 1; px |= (c ? 30 + x * 3 : 220 - y * 2) | (c ? 200 - y * 2 : 60 + x * 2) << 8 | (c ? 245 : 140 + ((x + y) >> 1)) << 16; }
+            else for (int s = 0; s < 24; s += 8) {
+                uint32_t sum = 0; for (uint32_t k = 0; k < 4; ++k) sum += texture[src + (2 * y + k / 2) * size * 2 + 2 * x + k % 2] >> s & 255;
+                px |= (sum / 4) << s;
+            }
+            texture.push_back(px);
         }
+        src = next;
     }
-    gpu.enqueue_igdc_asset(tex_words, 0x60000);
-    gpu.enqueue_bind_mesh({
-        {18, 28, 0x1C00, 0, 0, 0xFF2020FF}, {110, 64, 0x2800, 0, 0, 0xFF20FF20}, {18, 106, 0x1C00, 0, 0, 0xFFFF4020}
-    }, 0x1000);
-    gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
+    std::ifstream file("shaders/textured_tile.bwgsl");
+    std::ostringstream source; source << file.rdbuf();
+    if (source.str().empty()) { std::fprintf(stderr, "run from the repository root\n"); return 1; }
 
-    // Multi-bounce specular reflection pass (max_bounces = 2) -> traces primary + reflected rays (>16384 rays)
-    gpu.enqueue_raytrace_pass(2);
+    constexpr uint16_t UV = 63 << 8, FAR = 0x5DC0, NEAR = 0x3200;   // depths in the ratio of the floor's widths, so it is a flat rectangle
+    const std::vector<A::Vertex> crystal = {{36, 56, 0x1C00, 0, 0, 0xFF2020FF}, {220, 128, 0x2800, 0, 0, 0xFF20FF20}, {36, 212, 0x1C00, 0, 0, 0xFFFF4020}};
+    const std::vector<A::Vertex> floor = {{64, 32, FAR, 0, 0, ~0u}, {192, 32, FAR, UV, 0, ~0u}, {248, 240, NEAR, UV, UV, ~0u}, {64, 32, FAR, 0, 0, ~0u}, {248, 240, NEAR, UV, UV, ~0u}, {8, 240, NEAR, 0, UV, ~0u}};
+    const std::vector<A::Vertex> glass = {{32, 88, 0x1000, 0, 0, 0x8028DCFF}, {224, 88, 0x1000, 0, 0, 0x8028DCFF}, {128, 192, 0x1000, 0, 0, 0x8028DCFF}};
 
-    // Hybrid shadow mask pass (max_bounces = 0) -> populates L1 SRAM 0x18000 for ROP shadow modulation
-    gpu.enqueue_raytrace_pass(0);
-
-    std::ifstream ifs("shaders/textured_tile.bwgsl");
-    std::ostringstream ss; ss << ifs.rdbuf();
-    if (!gpu.enqueue_bwgsl_shader(ss.str(), 0)) return 2;
-
-    constexpr uint16_t UV_MAX = 63 << 8;
-    gpu.enqueue_bind_mesh({
-        {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {96, 16, 0x7800, UV_MAX, 0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF},
-        {32, 16, 0x7800, 0,      0,      0xFFFFFFFF}, {124, 120, 0x2800, UV_MAX, UV_MAX, 0xFFFFFFFF}, {4, 120, 0x2800, 0,      UV_MAX, 0xFFFFFFFF}
-    }, 0x0000);
-    gpu.enqueue_raster_draw(6, 1);
-
-    gpu.enqueue_ddg_tessellate(1, 0x04000, 4);
-    gpu.enqueue_raster_draw(12, 2);
-
-    gpu.enqueue_bind_mesh({
-        {16, 44, 0x1000, 0, 0, 0x8028DCFF}, {112, 44, 0x1000, 0, 0, 0x8028DCFF}, {64, 96, 0x1000, 0, 0, 0x8028DCFF}
-    }, 0x2000);
-    gpu.enqueue_raster_draw(3, 3);
-
+    gpu.enqueue_igdc_asset(texture, sram::TEXTURE * 8);
+    gpu.enqueue_bwgsl_shader(source.str());
+    for (const auto& window : gpu.windows()) {
+        gpu.enqueue_set_window(window);
+        gpu.enqueue_bind_mesh(crystal, 0x1000);
+        gpu.enqueue_ddg_tessellate(1);                              // splits the crystal in four and binds the result
+        gpu.enqueue_raytrace_pass(2);
+        gpu.enqueue_raytrace_pass(0);
+        gpu.enqueue_bind_mesh(floor);
+        gpu.enqueue_raster_draw(6, 1, A::DRAW_CLEAR_AND_SHADE);
+        gpu.enqueue_bind_mesh(crystal, 0x1000);
+        gpu.enqueue_ddg_tessellate(1);
+        gpu.enqueue_instanced_draw(0, {{0, 0, 0}, {-24, -40, 0x400, 31, 20, 12}});
+        gpu.enqueue_bind_mesh(glass, 0x2000);
+        gpu.enqueue_raster_draw(3);
+    }
     std::vector<uint32_t> fb;
-    RenderTelemetry stats = gpu.flush_and_present(fb, 24'000'000);
-    std::printf("[BWGFGPU Multi-Bounce RT (max_bounces=2) + DDG Tessellation + Perspective UV] Fence=%u | Rays=%u | Cycles=%u\n",
-                stats.completed_fence, stats.rays_intersected, stats.core_cycles);
+    const RenderTelemetry t = gpu.flush_and_present(fb, 60'000'000);
+    bwgf::sim::write_ppm("engine_bwgfgpu_frame.ppm", fb, W, H);
 
-    FILE* fp = fopen("engine_bwgfgpu_frame.ppm", "wb");
-    fprintf(fp, "P6\n%u %u\n255\n", W, H);
-    for (uint32_t px : fb) {
-        uint8_t rgb[3] = { uint8_t(px & 0xFF), uint8_t((px >> 8) & 0xFF), uint8_t((px >> 16) & 0xFF) };
-        fwrite(rgb, 1, 3, fp);
-    }
-    fclose(fp);
-    return 0;
+    auto at = [&](int x, int y) { return fb[y * W + x]; };
+    const bool sky = at(2, 2) == 0xFF6E381C, floor_ok = at(200, 230) != 0xFF6E381C, crystal_ok = at(60, 76) != 0xFF6E381C && (at(60, 76) & 255) > 100;
+    const bool ok = t.completed_fence == gpu.last_fence() && gpu.take_errors() == 0 && sky && floor_ok && crystal_ok;
+    std::printf("[BWGFGraphics] %ux%u in %zu windows | rays %u | cycles %u | %s\n", W, H, gpu.windows().size(), t.rays_intersected, t.core_cycles, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 2;
 }

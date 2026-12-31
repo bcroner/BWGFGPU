@@ -1,5 +1,8 @@
 `timescale 1ns/1ps
 
+// One shader core: 128-bit registers holding four Q16.16 lanes, one instruction at a time.
+// Instruction set: docs/PROGRAMMING.md. A program that retires 65,535 instructions without
+// reaching HALT is stopped with a fault.
 module bwgf_shader_core (
     input  logic         clk,
     input  logic         rst_n,
@@ -13,6 +16,9 @@ module bwgf_shader_core (
     input  logic [127:0] init_v250,
     input  logic [127:0] init_v251,
     input  logic [127:0] init_v252,
+    input  logic [15:0]  render_w,      // row stride of the reflection buffer
+    input  logic [15:0]  fb_width,      // full target size, for the light position
+    input  logic [15:0]  fb_height,
     output logic         wave_done,
     output logic         wave_fault,
     output logic [127:0] out_v254,
@@ -38,6 +44,7 @@ module bwgf_shader_core (
 
     state_t state;
     logic [9:0] pc; logic [63:0] ir; logic [127:0] alu_res; logic wb_en;
+    logic [15:0] retired;
     logic [17:0] tex_base;
     logic [3:0]  tex_shift;
     logic [5:0]  tx0, ty0, tx1, ty1;
@@ -77,17 +84,18 @@ module bwgf_shader_core (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= IDLE; pc <= 0; ir <= 0; alu_res <= 0; wb_en <= 0;
-            wave_done <= 0; wave_fault <= 0; out_v254 <= 0;
+            wave_done <= 0; wave_fault <= 0; out_v254 <= 0; retired <= 0;
             sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
         end else begin
             wave_done <= 0; wb_en <= 0;
             case (state)
                 IDLE: if (wave_start) begin
-                    pc <= entry_pc; wave_fault <= 0;
+                    pc <= entry_pc; wave_fault <= 0; retired <= 16'd0;
                     vrf[250] <= init_v250; vrf[251] <= init_v251; vrf[252] <= init_v252; vrf[255] <= 128'd0;
                     state <= FETCH;
                 end
-                FETCH: begin ir <= icache[pc]; state <= DECODE_EXEC; end
+                FETCH: if (retired == 16'hFFFF) begin wave_fault <= 1'b1; state <= HALTED; end
+                    else begin ir <= icache[pc]; retired <= retired + 16'd1; state <= DECODE_EXEC; end
                 DECODE_EXEC: begin
                     pc <= pc + 10'd1;
                     case (op)
@@ -102,13 +110,13 @@ module bwgf_shader_core (
                             alu_res <= {96'd0, $signed(m[31:0]) + $signed(m[63:32]) + $signed(m[95:64])};
                             wb_en <= 1; state <= WRITEBACK;
                         end
-                        8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= 18'h04000 + vrf[src0][17:0]; state <= MEM_WAIT; end
+                        8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= (op[0] ? 18'h06000 : 18'h04000) + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
-                        8'h45: begin // IR_PBR_GGX: Cook-Torrance GGX Trowbridge-Reitz NDF + Schlick Fresnel specular lobe
+                        8'h45: begin // IR_PBR_GGX: GGX-shaped screen-space highlight, a/(d^2/4 + a), around a light near the target's centre
                             automatic logic [31:0] base_c = vrf[src0][31:0];
-                            automatic int gx = int'({25'd0, vrf[src1][6:0]}) - 64;
-                            automatic int gy = int'({25'd0, vrf[src1][22:16]}) - 58;
+                            automatic int gx = int'({16'd0, vrf[src1][47:32]}) - int'({17'd0, fb_width[15:1]});
+                            automatic int gy = int'({16'd0, vrf[src1][63:48]}) - (int'({17'd0, fb_height[15:1]}) - int'({21'd0, fb_height[15:5]}) - int'({22'd0, fb_height[15:6]}));
                             automatic int dist2 = (gx * gx) + (gy * gy);
                             automatic int alpha = (imm32[7:0] == 8'd0) ? 32 : int'({24'd0, imm32[7:0]});
                             automatic int a2 = (alpha * alpha) >> 4;
@@ -125,13 +133,11 @@ module bwgf_shader_core (
                             wb_en   <= 1'b1;
                             state   <= WRITEBACK;
                         end
-                        8'h44: begin // IR_REFL_BLEND: 75% src0 RGBA8 + 25% L1 SRAM reflection buffer at imm32 + py*128 + px
-                            automatic logic [6:0] r_px = vrf[src1][6:0];
-                            automatic logic [6:0] r_py = vrf[src1][22:16];
+                        8'h44: begin // IR_REFL_BLEND: 75% src0 RGBA8 + 25% reflection buffer pixel at imm32 + py*render_w + px
                             refl_tex  <= vrf[src0][31:0];
                             sram_req  <= 1'b1;
                             sram_we   <= 1'b0;
-                            sram_addr <= imm32[17:0] + {4'd0, r_py, r_px};
+                            sram_addr <= imm32[17:0] + 18'((32'(vrf[src1][31:16]) * 32'(render_w)) + 32'(vrf[src1][15:0]));
                             state     <= REFL_WAIT;
                         end
                         8'h43: begin // IR_TEX_SAMPLE: Mipmapped 64x64->8x8 RGBA8 bilinear lookup at L1 0xC000 + imm32
@@ -154,8 +160,8 @@ module bwgf_shader_core (
                         end
                         8'h50: begin alu_res <= ($signed(vrf[src0][31:0]) < $signed(vrf[src1][31:0])) ? 128'hFFFFFFFF : 128'd0; wb_en <= 1; state <= WRITEBACK; end
                         8'h51: begin alu_res <= (vrf[imm32[7:0]][31:0] != 0) ? vrf[src0] : vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
-                        8'h52: begin pc <= pc + imm32[9:0]; state <= FETCH; end
-                        8'h53: begin if (vrf[src0][31:0] != 0) pc <= pc + imm32[9:0]; state <= FETCH; end
+                        8'h52: begin pc <= pc + 10'd1 + imm32[9:0]; state <= FETCH; end
+                        8'h53: begin if (vrf[src0][31:0] != 0) pc <= pc + 10'd1 + imm32[9:0]; state <= FETCH; end
                         8'h55: begin out_v254 <= vrf[254]; state <= FETCH; end
                         8'h5F: begin out_v254 <= vrf[254]; state <= HALTED; end
                         default: begin wave_fault <= 1; state <= HALTED; end

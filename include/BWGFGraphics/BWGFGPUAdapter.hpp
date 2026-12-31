@@ -1,16 +1,23 @@
 #pragma once
-// Standalone C++20 Hardware Backend Adapter for BWGFGPU (Rev 0.1)
+// Standalone C++20 Hardware Backend Adapter for BWGFGPU 
 // Drop-in header for bcroner/BWGFGraphics & bcroner/BriansGameEngine
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace bwgf::gpu {
@@ -29,7 +36,9 @@ enum class MmioReg : uint32_t {
     FB_BASE_HI    = 0x054, FB_DIMS       = 0x058, IGDC_SRC_LO   = 0x060,
     IGDC_SRC_HI   = 0x064, IGDC_DST_SRAM = 0x068, IGDC_LEN_CTRL = 0x06C,
     PERF_CYCLES   = 0x070, PERF_RAYS     = 0x074, SHADER_OUT_LO = 0x078,
-    ACTIVE_CORES  = 0x07C
+    ACTIVE_CORES  = 0x07C, DDG_OUT_TRIS  = 0x09C, SCAN_BASE_LO  = 0x0A0,
+    SCAN_BASE_HI  = 0x0A4, SCAN_DIMS     = 0x0A8, FRAME_COUNT   = 0x0AC,
+    MAX_TARGET_PX = 0x0B4
 };
 
 // -----------------------------------------------------------------------------
@@ -38,7 +47,8 @@ enum class MmioReg : uint32_t {
 enum class CmdOpcode : uint8_t {
     CMD_NOP          = 0x00, CMD_FENCE        = 0x01, CMD_IGDC_DECODE  = 0x02,
     CMD_BIND_SHADER  = 0x03, CMD_BIND_MESH    = 0x04, CMD_DDG_DISPATCH = 0x05,
-    CMD_DRAW_RASTER  = 0x06, CMD_TRACE_RAYS   = 0x07, CMD_RUN_SHADER   = 0x08
+    CMD_DRAW_RASTER  = 0x06, CMD_TRACE_RAYS   = 0x07, CMD_RUN_SHADER   = 0x08,
+    CMD_SET_WINDOW   = 0x09, CMD_CLEAR        = 0x0A, CMD_BIND_TARGET  = 0x0B
 };
 
 enum class IrOpcode : uint8_t {
@@ -87,17 +97,28 @@ inline uint8_t parse_reg(const std::string& tok) {
     };
     if (auto it = aliases.find(tok); it != aliases.end()) return it->second;
     if (tok.size() >= 2 && (tok[0] == 'v' || tok[0] == 'V')) {
-        int idx = std::stoi(tok.substr(1));
-        if (idx >= 0 && idx <= 255) return static_cast<uint8_t>(idx);
+        size_t used = 0;
+        const int idx = std::isdigit(static_cast<unsigned char>(tok[1])) ? std::stoi(tok.substr(1), &used) : -1;
+        if (used + 1 == tok.size() && idx <= 255) return static_cast<uint8_t>(idx);
     }
-    throw std::runtime_error("BWGFGPUAdapter: unknown register '" + tok + "'");
+    throw std::runtime_error("unknown register '" + tok + "'");
 }
 
+// Integers (decimal or 0x hex, optional sign) are used as they are; a decimal point or an f
+// suffix makes a Q16.16 constant.
 inline uint32_t parse_imm32(const std::string& tok) {
-    if (!tok.empty() && (tok.back() == 'f' || tok.back() == 'F' || tok.find('.') != std::string::npos)) {
-        return static_cast<uint32_t>(static_cast<int32_t>(std::stof(tok) * 65536.0f));
+    size_t used = 0;
+    const bool hex = tok.find("0x") != std::string::npos || tok.find("0X") != std::string::npos;
+    if (!hex && (tok.find('.') != std::string::npos || tok.back() == 'f' || tok.back() == 'F')) {
+        const double q = std::round(std::stod(tok, &used) * 65536.0);
+        if (used + ((tok.back() == 'f' || tok.back() == 'F') ? 1 : 0) != tok.size()) throw std::runtime_error("bad number '" + tok + "'");
+        if (q < -2147483648.0 || q > 2147483647.0) throw std::runtime_error("'" + tok + "' does not fit in Q16.16");
+        return static_cast<uint32_t>(static_cast<int32_t>(q));
     }
-    return static_cast<uint32_t>(std::stoul(tok, nullptr, 0));
+    const long long v = std::stoll(tok, &used, 0);
+    if (used != tok.size()) throw std::runtime_error("bad number '" + tok + "'");
+    if (v < -2147483648LL || v > 4294967295LL) throw std::runtime_error("'" + tok + "' does not fit in 32 bits");
+    return static_cast<uint32_t>(v);
 }
 
 inline std::vector<std::string> tokenize(const std::string& raw) {
@@ -114,62 +135,78 @@ inline std::vector<std::string> tokenize(const std::string& raw) {
 
 } // namespace detail
 
+// One instruction per line, "OP dst, src..., imm"; labels end with ':'; ';', '#' and '//' start
+// comments. Throws std::runtime_error with the line number on any mistake.
 inline std::vector<uint64_t> assemble_bwgsl(const std::string& source) {
+    struct Line { std::vector<std::string> tok; uint32_t number; };
+    // Operand kinds: d/a/b/c = register into dst/src0/src1/imm, i = optional immediate, m = register or
+    // immediate (MOV), l = label or relative offset
+    struct Form { IrOpcode op; const char* args; uint32_t default_imm; };
+    static const std::unordered_map<std::string, Form> forms = {
+        {"NOP", {IrOpcode::IR_NOP, "", 0}},           {"MOV", {IrOpcode::IR_MOV, "dm", 0}},
+        {"FADD", {IrOpcode::IR_FADD, "dab", 0}},      {"FSUB", {IrOpcode::IR_FSUB, "dab", 0}},
+        {"FMUL", {IrOpcode::IR_FMUL, "dab", 0}},      {"FFMA", {IrOpcode::IR_FFMA, "dabc", 0}},
+        {"DOT3", {IrOpcode::IR_DOT3, "dab", 0}},      {"DDG_GAUSS_K", {IrOpcode::IR_DDG_GAUSS_K, "da", 0}},
+        {"DDG_MEAN_H", {IrOpcode::IR_DDG_MEAN_H, "da", 0}}, {"L1_LD4", {IrOpcode::IR_L1_LD4, "dai", 0}},
+        {"L1_ST4", {IrOpcode::IR_L1_ST4, "abi", 0}},  {"TEX_SAMPLE", {IrOpcode::IR_TEX_SAMPLE, "dai", 0}},
+        {"REFL_BLEND", {IrOpcode::IR_REFL_BLEND, "dabi", 0x18000}}, {"PBR_GGX", {IrOpcode::IR_PBR_GGX, "dabi", 48}},
+        {"CMP_LT", {IrOpcode::IR_CMP_LT, "dab", 0}},  {"SEL", {IrOpcode::IR_SEL, "dabc", 0}},
+        {"JMP", {IrOpcode::IR_JMP, "l", 0}},          {"BR_NZ", {IrOpcode::IR_BR_NZ, "la", 0}},
+        {"EMIT", {IrOpcode::IR_EMIT, "", 0}},         {"HALT", {IrOpcode::IR_HALT, "", 0}}
+    };
     std::istringstream lines(source);
-    std::vector<std::vector<std::string>> parsed;
+    std::vector<Line> parsed;
     std::unordered_map<std::string, uint32_t> labels;
+    uint32_t number = 0;
+    auto fail = [](uint32_t n, const std::string& why) -> void { throw std::runtime_error("line " + std::to_string(n) + ": " + why); };
 
-    for (std::string line; std::getline(lines, line);) {
-        auto toks = detail::tokenize(line);
+    for (std::string text; std::getline(lines, text);) {
+        ++number;
+        auto toks = detail::tokenize(text);
         if (toks.empty()) continue;
         if (toks[0].back() == ':') {
-            labels[toks[0].substr(0, toks[0].size() - 1)] = static_cast<uint32_t>(parsed.size());
+            const std::string name = toks[0].substr(0, toks[0].size() - 1);
+            if (!labels.emplace(name, static_cast<uint32_t>(parsed.size())).second) fail(number, "label '" + name + "' is defined twice");
             toks.erase(toks.begin());
         }
-        if (!toks.empty()) parsed.push_back(std::move(toks));
+        if (!toks.empty()) parsed.push_back({std::move(toks), number});
     }
+    if (parsed.size() > 1024) throw std::runtime_error("program has " + std::to_string(parsed.size()) + " instructions; the instruction cache holds 1024");
 
     std::vector<uint64_t> code;
     code.reserve(parsed.size());
     for (uint32_t pc = 0; pc < parsed.size(); ++pc) {
-        const auto& t = parsed[pc];
-        const std::string& op = t[0];
-        if      (op == "NOP")         code.push_back(encode_ir(IrOpcode::IR_NOP, 0, 0, 0, 0));
-        else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
-        else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
-        else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
-        else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
-        else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
-        else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
-        else if (op == "HALT")        code.push_back(encode_ir(IrOpcode::IR_HALT, 0, 0, 0, 0));
-        else if (op == "EMIT")        code.push_back(encode_ir(IrOpcode::IR_EMIT, 0, 0, 0, 0));
-        else if (op == "MOV") {
-            uint8_t dst = detail::parse_reg(t.at(1));
-            if (std::isalpha(static_cast<unsigned char>(t.at(2)[0])))
-                code.push_back(encode_ir(IrOpcode::IR_MOV, dst, detail::parse_reg(t.at(2)), 0, 0));
-            else
-                code.push_back(encode_ir(IrOpcode::IR_MOV, dst, 0, 1, detail::parse_imm32(t.at(2))));
-        }
-        else if (op == "FADD")        code.push_back(encode_ir(IrOpcode::IR_FADD, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), 0));
-        else if (op == "FSUB")        code.push_back(encode_ir(IrOpcode::IR_FSUB, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), 0));
-        else if (op == "FMUL")        code.push_back(encode_ir(IrOpcode::IR_FMUL, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), 0));
-        else if (op == "FFMA")        code.push_back(encode_ir(IrOpcode::IR_FFMA, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), detail::parse_reg(t.at(4))));
-        else if (op == "DOT3")        code.push_back(encode_ir(IrOpcode::IR_DOT3, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), 0));
-        else if (op == "DDG_GAUSS_K") code.push_back(encode_ir(IrOpcode::IR_DDG_GAUSS_K, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, 0));
-        else if (op == "DDG_MEAN_H")  code.push_back(encode_ir(IrOpcode::IR_DDG_MEAN_H, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, 0));
-        else if (op == "L1_LD4")      code.push_back(encode_ir(IrOpcode::IR_L1_LD4, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
-        else if (op == "L1_ST4")      code.push_back(encode_ir(IrOpcode::IR_L1_ST4, 0, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
-        else if (op == "CMP_LT")      code.push_back(encode_ir(IrOpcode::IR_CMP_LT, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), 0));
-        else if (op == "SEL")         code.push_back(encode_ir(IrOpcode::IR_SEL, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), detail::parse_reg(t.at(4))));
-        else if (op == "JMP") {
-            int32_t rel = labels.count(t.at(1)) ? (int32_t(labels[t[1]]) - int32_t(pc + 1)) : std::stoi(t.at(1));
-            code.push_back(encode_ir(IrOpcode::IR_JMP, 0, 0, 0, static_cast<uint32_t>(rel)));
-        }
-        else if (op == "BR_NZ") {
-            int32_t rel = labels.count(t.at(1)) ? (int32_t(labels[t[1]]) - int32_t(pc + 1)) : std::stoi(t.at(1));
-            code.push_back(encode_ir(IrOpcode::IR_BR_NZ, 0, detail::parse_reg(t.at(2)), 0, static_cast<uint32_t>(rel)));
-        }
-        else throw std::runtime_error("BWGFGPUAdapter: unsupported opcode '" + op + "'");
+        const auto& t = parsed[pc].tok;
+        const auto it = forms.find(t[0]);
+        if (it == forms.end()) fail(parsed[pc].number, "unknown instruction '" + t[0] + "'");
+        const Form& f = it->second;
+        const size_t max_args = std::strlen(f.args), min_args = max_args - (std::strchr(f.args, 'i') ? 1 : 0);
+        if (t.size() - 1 < min_args || t.size() - 1 > max_args)
+            fail(parsed[pc].number, t[0] + " takes " + std::to_string(min_args) + (min_args != max_args ? " or " + std::to_string(max_args) : "") + " operands");
+        uint8_t dst = 0, s0 = 0, s1 = 0;
+        uint32_t imm = f.default_imm;
+        try {
+            for (size_t k = 1; k < t.size(); ++k) switch (f.args[k - 1]) {
+                case 'd': dst = detail::parse_reg(t[k]); break;
+                case 'a': s0  = detail::parse_reg(t[k]); break;
+                case 'b': s1  = detail::parse_reg(t[k]); break;
+                case 'c': imm = detail::parse_reg(t[k]); break;
+                case 'i': imm = detail::parse_imm32(t[k]); break;
+                case 'm':
+                    if (std::isalpha(static_cast<unsigned char>(t[k][0]))) s0 = detail::parse_reg(t[k]);
+                    else { s1 = 1; imm = detail::parse_imm32(t[k]); }
+                    break;
+                case 'l':
+                    if (auto lb = labels.find(t[k]); lb != labels.end()) imm = static_cast<uint32_t>(int32_t(lb->second) - int32_t(pc + 1));
+                    else if (std::isalpha(static_cast<unsigned char>(t[k][0])) || t[k][0] == '_') throw std::runtime_error("unknown label '" + t[k] + "'");
+                    else imm = detail::parse_imm32(t[k]);
+                    break;
+                default: break;
+            }
+        } catch (const std::invalid_argument&) { fail(parsed[pc].number, "bad operand");
+        } catch (const std::out_of_range&)     { fail(parsed[pc].number, "number out of range");
+        } catch (const std::runtime_error& e)  { fail(parsed[pc].number, e.what()); }
+        code.push_back(encode_ir(f.op, dst, s0, s1, imm));
     }
     return code;
 }
@@ -187,206 +224,308 @@ struct RenderTelemetry {
     uint8_t active_shader_cores{0};
 };
 
-class BWGFGPUAdapter {
-public:
-    explicit BWGFGPUAdapter(HardwareBus bus, uint64_t ring=0x10000000ULL, uint64_t asset=0x20000000ULL, uint64_t shd=0x25000000ULL, uint64_t fb=0x30000000ULL, uint32_t rwords=256)
-        : bus_(std::move(bus)), ring_(ring), asset_base_(asset), asset_cur_(asset), shd_(shd), fb_(fb), rwords_(rwords) {}
-    bool initialize(uint16_t w, uint16_t h) {
-        if (!bus_.mmio_read || !bus_.mmio_write || read_mmio(MmioReg::GPU_ID) != GPU_ID_SIGNATURE) return false;
-        w_=w; h_=h; tail_=0; fence_=1; asset_cur_=asset_base_; cmd_.clear();
-        write_mmio(MmioReg::GPU_CTRL, 2); write_mmio(MmioReg::RING_BASE_LO, uint32_t(ring_)); write_mmio(MmioReg::RING_BASE_HI, uint32_t(ring_>>32));
-        write_mmio(MmioReg::RING_SIZE, rwords_); write_mmio(MmioReg::FB_BASE_LO, uint32_t(fb_)); write_mmio(MmioReg::FB_BASE_HI, uint32_t(fb_>>32));
-        write_mmio(MmioReg::FB_DIMS, (uint32_t(h)<<16)|w); write_mmio(MmioReg::IRQ_MASK, 7); write_mmio(MmioReg::GPU_CTRL, 1);
-        return true;
-    }
-    uint64_t enqueue_igdc_asset(const std::vector<uint64_t>& wds, uint32_t dst_off) {
-        uint64_t src = asset_cur_; size_t b = wds.size()*8; bus_.dma_write(src, wds.data(), b); asset_cur_ += (b+63ULL)&~63ULL;
-        cmd_.push_back(pack_cmd(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0)); cmd_.push_back(src); cmd_.push_back((uint64_t(dst_off)<<32)|uint32_t(b));
-        return src;
-    }
-    bool enqueue_bwgsl_shader(const std::string& src, uint16_t slot=0) {
-        auto ir = assemble_bwgsl(src); if (ir.empty()) return false;
-        bus_.dma_write(shd_, ir.data(), ir.size()*8);
-        cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_SHADER, 2, 0, slot)); cmd_.push_back(shd_); cmd_.push_back(ir.size());
-        return true;
-    }
-    void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_RUN_SHADER, 0, cnt&0xF, pc)); }
-    void enqueue_ddg_pass(uint32_t cnt, uint16_t mode=0) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DDG_DISPATCH, 0, mode, cnt)); }
-    struct Vertex {
-        uint16_t x, y, z;
-        uint16_t u, v;
-        uint32_t abgr;
-    };
-    void enqueue_ddg_tessellate(uint32_t coarse_tri_count, uint32_t refined_vbo_byte_offset = 0x04000, uint32_t refined_tri_count = 0) {
-        cmd_.push_back(pack_cmd(static_cast<CmdOpcode>(0x03), 1, 0x0002, 0));
-        cmd_.push_back(coarse_tri_count);
-        if (refined_tri_count > 0) {
-            cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
-            cmd_.push_back(refined_vbo_byte_offset >> 3);
-            cmd_.push_back(refined_tri_count);
-        }
-    }
 
-struct SahBvhBuildResult {
-    std::vector<Vertex>   ordered_verts;
-    std::vector<uint64_t> bvh_nodes; // 2 words per node for L1 SRAM 0x10000 (byte 0x80000)
-};
-
-static SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_t max_leaf_tris = 2) {
-    struct TriInfo {
-        uint32_t idx;
-        uint16_t min_x, min_y, min_z, max_x, max_y, max_z;
-        float    cx, cy, cz;
-    };
-    const uint32_t ntris = static_cast<uint32_t>(verts.size() / 3);
-    SahBvhBuildResult res;
-    if (ntris == 0) return res;
-
-    std::vector<TriInfo> tris(ntris);
-    for (uint32_t i = 0; i < ntris; ++i) {
-        const Vertex& a = verts[i * 3 + 0];
-        const Vertex& b = verts[i * 3 + 1];
-        const Vertex& c = verts[i * 3 + 2];
-        TriInfo t{};
-        t.idx   = i;
-        t.min_x = std::min({a.x, b.x, c.x}); t.max_x = std::max({a.x, b.x, c.x});
-        t.min_y = std::min({a.y, b.y, c.y}); t.max_y = std::max({a.y, b.y, c.y});
-        t.min_z = std::min({a.z, b.z, c.z}); t.max_z = std::max({a.z, b.z, c.z});
-        t.cx    = (float(a.x) + b.x + c.x) / 3.0f;
-        t.cy    = (float(a.y) + b.y + c.y) / 3.0f;
-        t.cz    = (float(a.z) + b.z + c.z) / 3.0f;
-        tris[i] = t;
-    }
-
-    auto surface_area = [](uint16_t x0, uint16_t y0, uint16_t z0, uint16_t x1, uint16_t y1, uint16_t z1) -> float {
-        float dx = float(x1 - x0) + 1.0f, dy = float(y1 - y0) + 1.0f, dz = float(z1 - z0) + 1.0f;
-        return 2.0f * (dx * dy + dy * dz + dz * dx);
-    };
-
-    auto emit_node = [&](uint16_t x0, uint16_t y0, uint16_t z0, uint16_t x1, uint16_t y1, uint16_t z1,
-                         uint8_t l_or_first, uint8_t r_or_cnt) -> uint8_t {
-        uint8_t id = static_cast<uint8_t>(res.bvh_nodes.size() / 2);
-        uint64_t w0 = (uint64_t(z0) << 32) | (uint64_t(y0) << 16) | x0;
-        uint64_t w1 = (uint64_t(l_or_first) << 56) | (uint64_t(r_or_cnt) << 48) |
-                      (uint64_t(z1) << 32) | (uint64_t(y1) << 16) | x1;
-        res.bvh_nodes.push_back(w0);
-        res.bvh_nodes.push_back(w1);
-        return id;
-    };
-
-    std::vector<uint32_t> leaf_order;
-    leaf_order.reserve(ntris);
-
-    auto build_rec = [&](auto& self, uint32_t begin, uint32_t end, uint32_t depth) -> uint8_t {
-        uint16_t bx0 = 0xFFFF, by0 = 0xFFFF, bz0 = 0xFFFF, bx1 = 0, by1 = 0, bz1 = 0;
-        for (uint32_t i = begin; i < end; ++i) {
-            bx0 = std::min(bx0, tris[i].min_x); by0 = std::min(by0, tris[i].min_y); bz0 = std::min(bz0, tris[i].min_z);
-            bx1 = std::max(bx1, tris[i].max_x); by1 = std::max(by1, tris[i].max_y); bz1 = std::max(bz1, tris[i].max_z);
-        }
-        uint32_t count = end - begin;
-        if (count <= max_leaf_tris || depth >= 14 || (res.bvh_nodes.size() / 2) >= 240) {
-            uint8_t first = static_cast<uint8_t>(leaf_order.size());
-            for (uint32_t i = begin; i < end; ++i) leaf_order.push_back(tris[i].idx);
-            return emit_node(bx0, by0, bz0, bx1, by1, bz1, first, static_cast<uint8_t>(0x80U | (count & 0x7FU)));
-        }
-
-        float best_cost = std::numeric_limits<float>::max();
-        int best_axis = 0;
-        uint32_t best_mid = begin + count / 2;
-        float parent_sa = surface_area(bx0, by0, bz0, bx1, by1, bz1);
-
-        for (int axis = 0; axis < 3; ++axis) {
-            std::sort(tris.begin() + begin, tris.begin() + end, [&](const TriInfo& a, const TriInfo& b) {
-                float ca = (axis == 0) ? a.cx : ((axis == 1) ? a.cy : a.cz);
-                float cb = (axis == 0) ? b.cx : ((axis == 1) ? b.cy : b.cz);
-                return ca < cb;
-            });
-            for (uint32_t mid = begin + 1; mid < end; ++mid) {
-                uint16_t lx0 = 0xFFFF, ly0 = 0xFFFF, lz0 = 0xFFFF, lx1 = 0, ly1 = 0, lz1 = 0;
-                uint16_t rx0 = 0xFFFF, ry0 = 0xFFFF, rz0 = 0xFFFF, rx1 = 0, ry1 = 0, rz1 = 0;
-                for (uint32_t i = begin; i < mid; ++i) {
-                    lx0 = std::min(lx0, tris[i].min_x); ly0 = std::min(ly0, tris[i].min_y); lz0 = std::min(lz0, tris[i].min_z);
-                    lx1 = std::max(lx1, tris[i].max_x); ly1 = std::max(ly1, tris[i].max_y); lz1 = std::max(lz1, tris[i].max_z);
-                }
-                for (uint32_t i = mid; i < end; ++i) {
-                    rx0 = std::min(rx0, tris[i].min_x); ry0 = std::min(ry0, tris[i].min_y); rz0 = std::min(rz0, tris[i].min_z);
-                    rx1 = std::max(rx1, tris[i].max_x); ry1 = std::max(ry1, tris[i].max_y); rz1 = std::max(rz1, tris[i].max_z);
-                }
-                float cost = 0.5f + (surface_area(lx0, ly0, lz0, lx1, ly1, lz1) * float(mid - begin) +
-                                     surface_area(rx0, ry0, rz0, rx1, ry1, rz1) * float(end - mid)) / parent_sa;
-                if (cost < best_cost) { best_cost = cost; best_axis = axis; best_mid = mid; }
-            }
-        }
-
-        std::sort(tris.begin() + begin, tris.begin() + end, [&](const TriInfo& a, const TriInfo& b) {
-            float ca = (best_axis == 0) ? a.cx : ((best_axis == 1) ? a.cy : a.cz);
-            float cb = (best_axis == 0) ? b.cx : ((best_axis == 1) ? b.cy : b.cz);
-            return ca < cb;
-        });
-
-        uint8_t my_id = emit_node(bx0, by0, bz0, bx1, by1, bz1, 0, 0);
-        uint8_t left_id  = self(self, begin, best_mid, depth + 1);
-        uint8_t right_id = self(self, best_mid, end, depth + 1);
-        res.bvh_nodes[my_id * 2 + 1] = (uint64_t(left_id) << 56) | (uint64_t(right_id) << 48) |
-                                       (uint64_t(bz1) << 32) | (uint64_t(by1) << 16) | bx1;
-        return my_id;
-    };
-
-    build_rec(build_rec, 0, ntris, 0);
-    res.ordered_verts.reserve(verts.size());
-    for (uint32_t ti : leaf_order) {
-        res.ordered_verts.push_back(verts[ti * 3 + 0]);
-        res.ordered_verts.push_back(verts[ti * 3 + 1]);
-        res.ordered_verts.push_back(verts[ti * 3 + 2]);
-    }
-    return res;
+// L1 scratchpad layout, 64-bit word addresses (docs/PROGRAMMING.md has the full map)
+namespace sram {
+constexpr uint32_t VBO = 0x00000, TESSELLATED = 0x00800, GAUSS_K = 0x04000, MEAN_H = 0x06000, INSTANCES = 0x08000, TEXTURE = 0x0C000,
+                   BVH = 0x10000, ROP_COLOR = 0x14000, REFLECTION = 0x18000, SHADOW = 0x1C000, DEPTH = 0x20000,
+                   DDG_VERTS = 0x32000, DDG_HALFEDGES = 0x34000, WORDS = 0x40000;
 }
 
-    void enqueue_bind_mesh_with_bvh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
-        SahBvhBuildResult bvh = build_sah_bvh(verts);
-        enqueue_igdc_asset(bvh.bvh_nodes, 0x80000); // L1 SRAM word 0x10000 = BVH AABB tree
-        enqueue_bind_mesh(bvh.ordered_verts, sram_byte_offset);
+// -----------------------------------------------------------------------------
+// 4. Half-edge tables for the curvature engine
+// -----------------------------------------------------------------------------
+struct HalfEdgeMesh {
+    std::vector<uint64_t> vertices;    // {first half-edge, z, y, x}, positions in signed Q8.8
+    std::vector<uint64_t> halfedges;   // {corner, twin, origin}
+};
+
+// Builds the tables from a triangle mesh (the same inputs as BwgfManifold::from_triangle_mesh).
+// scale multiplies every position before it is rounded to Q8.8; mean curvature then comes back
+// divided by scale. Throws if the mesh is not an oriented manifold or does not fit the hardware.
+inline HalfEdgeMesh build_halfedge_mesh(const std::vector<std::array<float, 3>>& pos, const std::vector<std::array<uint32_t, 3>>& faces, float scale = 1.0f) {
+    constexpr uint32_t NONE = 0xFFFF;
+    const uint32_t nv = static_cast<uint32_t>(pos.size()), nh = static_cast<uint32_t>(faces.size() * 3);
+    if (nv > 8192) throw std::runtime_error("curvature mesh has more than 8192 vertices");
+    if (nh > sram::WORDS - sram::DDG_HALFEDGES) throw std::runtime_error("curvature mesh has more than 16384 faces");
+
+    std::vector<uint32_t> origin(nh), twin(nh, NONE), first(nv, NONE), corners(nv, 0);
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> edges;
+    for (uint32_t h = 0; h < nh; ++h) {
+        const auto& f = faces[h / 3];
+        const uint32_t a = f[h % 3], b = f[(h + 1) % 3];
+        if (a >= nv || b >= nv) throw std::runtime_error("face refers to a missing vertex");
+        if (a == b) throw std::runtime_error("face repeats a vertex");
+        origin[h] = a; ++corners[a]; if (first[a] == NONE) first[a] = h;
+        if (!edges.emplace(std::make_pair(a, b), h).second) throw std::runtime_error("mesh is not an oriented manifold: two faces use one edge in the same direction");
     }
-    void enqueue_bind_mesh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
-        std::vector<uint64_t> vbo_words;
-        vbo_words.reserve(verts.size() * 2);
-        for (const auto& vt : verts) {
-            vbo_words.push_back((uint64_t(vt.z) << 32) | (uint64_t(vt.y) << 16) | vt.x);
-            vbo_words.push_back((uint64_t(vt.abgr) << 32) | (uint64_t(vt.v) << 16) | vt.u);
+    for (const auto& [e, h] : edges) if (auto it = edges.find({e.second, e.first}); it != edges.end()) twin[h] = it->second;
+    for (uint32_t h = 0; h < nh; ++h) if (twin[h] == NONE) first[origin[h]] = h;    // boundary fans start at the open edge
+
+    HalfEdgeMesh m;
+    for (uint32_t v = 0; v < nv; ++v) {
+        uint64_t w = uint64_t(first[v]) << 48;
+        for (int k = 0; k < 3; ++k) {
+            const float q = std::round(pos[v][k] * scale * 256.0f);
+            if (!(q >= -32768.0f && q <= 32767.0f)) throw std::runtime_error("position does not fit in Q8.8; use a smaller scale");
+            w |= uint64_t(uint16_t(int16_t(q))) << (16 * k);
         }
-        enqueue_igdc_asset(vbo_words, sram_byte_offset);
-        cmd_.push_back(pack_cmd(CmdOpcode::CMD_BIND_MESH, 2, 0, 0));
-        cmd_.push_back(sram_byte_offset >> 3);
-        cmd_.push_back(verts.size() / 3);
+        m.vertices.push_back(w);
+        uint32_t seen = 0, h = first[v];                                             // one fan must reach every corner
+        while (h != NONE && seen <= corners[v]) { ++seen; h = twin[h % 3 == 0 ? h + 2 : h - 1]; if (h == first[v]) break; }
+        if (seen != corners[v]) throw std::runtime_error("vertex " + std::to_string(v) + " joins separate fans (non-manifold)");
+        if (seen > 255) throw std::runtime_error("vertex " + std::to_string(v) + " has more than 255 faces");
     }
-    struct InstanceDesc {
-        int16_t dx{0}, dy{0}, dz{0};
-        uint8_t r5{31}, g5{31}, b5{31};
+    for (uint32_t h = 0; h < nh; ++h) m.halfedges.push_back((uint64_t(h % 3) << 32) | (uint64_t(twin[h]) << 16) | origin[h]);
+    return m;
+}
+
+// Tagged run-length form of a word stream, or nothing if it would not be smaller or cannot be
+// expressed (a lone word whose top byte is 0x01 has no literal form).
+inline std::optional<std::vector<uint64_t>> compress_rle(const std::vector<uint64_t>& w) {
+    std::vector<uint64_t> out;
+    for (size_t i = 0; i < w.size();) {
+        size_t n = 1;
+        while (i + n < w.size() && w[i + n] == w[i] && n < 0xFFFF) ++n;
+        if (n >= 2 && (w[i] >> 40) == 0) { out.push_back((0x01ULL << 56) | (uint64_t(n) << 40) | w[i]); i += n; }
+        else { if ((w[i] >> 56) == 0x01) return std::nullopt; out.push_back(w[i]); ++i; }
+    }
+    if (out.size() >= w.size()) return std::nullopt;
+    return out;
+}
+
+// -----------------------------------------------------------------------------
+// 5. Render adapter
+// -----------------------------------------------------------------------------
+class BWGFGPUAdapter {
+public:
+    enum DrawFlags : uint32_t { DRAW_PLAIN = 0, DRAW_CLEAR_AND_SHADE = 1u << 16, DRAW_SHADE = 1u << 17 };
+    enum DdgMode : uint16_t { DDG_GAUSS = 0, DDG_MEAN = 1, DDG_TESSELLATE = 2, DDG_GAUSS_MEAN = 3 };
+    enum ClearMask : uint16_t { CLEAR_DEPTH = 1, CLEAR_COLOR = 2, CLEAR_LIGHTING = 4, CLEAR_ALL = 7 };
+    struct Vertex { uint16_t x, y, z; uint16_t u, v; uint32_t abgr; };
+    struct Window { uint16_t x, y, w, h; };
+    struct InstanceDesc { int16_t dx{0}, dy{0}, dz{0}; uint8_t r5{31}, g5{31}, b5{31}; };
+    struct SahBvhBuildResult {
+        std::vector<Vertex>   ordered_verts;
+        std::vector<uint64_t> bvh_nodes;   // 2 words per node
     };
-    void enqueue_instanced_draw(uint32_t verts, const std::vector<InstanceDesc>& instances) {
+
+    explicit BWGFGPUAdapter(HardwareBus bus, uint64_t ring=0x10000000ULL, uint64_t asset=0x20000000ULL, uint64_t shd=0x25000000ULL, uint64_t fb=0x30000000ULL, uint32_t rwords=256)
+        : bus_(std::move(bus)), ring_(ring), asset_base_(asset), asset_cur_(asset), shd_base_(shd), shd_cur_(shd), fb_(fb), rwords_(rwords) {
+        if (rwords_ < 4 || (rwords_ & (rwords_ - 1)) != 0) throw std::invalid_argument("ring size must be a power of two, at least 4");
+    }
+
+    bool initialize(uint16_t w, uint16_t h) {
+        if (!bus_.mmio_read || !bus_.mmio_write || !bus_.dma_write || read_mmio(MmioReg::GPU_ID) != GPU_ID_SIGNATURE) return false;
+        w_=w; h_=h; tail_=0; fence_=1; asset_cur_=asset_base_; shd_cur_=shd_base_; cmd_.clear();
+        write_mmio(MmioReg::GPU_CTRL, 2); write_mmio(MmioReg::RING_BASE_LO, uint32_t(ring_)); write_mmio(MmioReg::RING_BASE_HI, uint32_t(ring_>>32));
+        write_mmio(MmioReg::RING_SIZE, rwords_); write_mmio(MmioReg::FB_BASE_LO, uint32_t(fb_)); write_mmio(MmioReg::FB_BASE_HI, uint32_t(fb_>>32));
+        write_mmio(MmioReg::FB_DIMS, (uint32_t(h)<<16)|w); write_mmio(MmioReg::IRQ_STATUS, 0xFFFFFFFFu); write_mmio(MmioReg::IRQ_MASK, 0x27); write_mmio(MmioReg::GPU_CTRL, 1);
+        return true;
+    }
+
+    // ---- Assets ----
+    // Copies words to L1 at a byte offset; run-length encoded when that is smaller.
+    uint64_t enqueue_igdc_asset(const std::vector<uint64_t>& wds, uint32_t dst_off) {
+        if (dst_off % 8 != 0 || uint64_t(dst_off) / 8 + wds.size() > sram::WORDS) throw std::runtime_error("asset does not fit in L1 SRAM");
+        const auto packed = compress_rle(wds);
+        const auto& src_words = packed ? *packed : wds;
+        const uint64_t src = upload(src_words.data(), src_words.size() * 8);
+        push(CmdOpcode::CMD_IGDC_DECODE, packed ? 1 : 0, 0, {src, (uint64_t(dst_off) << 32) | uint32_t(src_words.size() * 8)});
+        return src;
+    }
+    // Loads a BriansDB IGDC v2 archive. The hardware reads "stored" archives; decompress others with igdc::decompress first.
+    uint64_t enqueue_igdc_archive(const std::vector<uint8_t>& bytes, uint32_t dst_off) {
+        if (bytes.size() < 23 || std::memcmp(bytes.data(), "IGDC\x02", 5) != 0) throw std::runtime_error("not an IGDC v2 archive");
+        if (!(bytes[22] & 1)) throw std::runtime_error("IGDC archive has a coded payload: decompress it in software first");
+        const uint64_t src = upload(bytes.data(), bytes.size());
+        push(CmdOpcode::CMD_IGDC_DECODE, 2, 0, {src, (uint64_t(dst_off) << 32) | uint32_t(bytes.size())});
+        return src;
+    }
+
+    // ---- Shaders ----
+    bool enqueue_bwgsl_shader(const std::string& src, uint16_t slot=0) {
+        auto ir = assemble_bwgsl(src); if (ir.empty()) return false;
+        if (slot + ir.size() > 1024) throw std::runtime_error("shader does not fit in the instruction cache at this slot");
+        bus_.dma_write(shd_cur_, ir.data(), ir.size()*8);
+        push(CmdOpcode::CMD_BIND_SHADER, 0, slot, {shd_cur_, ir.size()});
+        shd_cur_ += (ir.size()*8+63ULL)&~63ULL;
+        return true;
+    }
+    void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { push(CmdOpcode::CMD_RUN_SHADER, cnt&0xF, pc); }
+
+    // ---- Geometry ----
+    // Curvature per vertex: K at sram::GAUSS_K + v, H at sram::MEAN_H + v (Q16.16), read by DDG_GAUSS_K / DDG_MEAN_H
+    void enqueue_ddg_curvature(const HalfEdgeMesh& m, DdgMode mode = DDG_GAUSS_MEAN) {
+        if (mode == DDG_TESSELLATE) throw std::invalid_argument("use enqueue_ddg_tessellate");
+        enqueue_igdc_asset(m.vertices, sram::DDG_VERTS * 8);
+        enqueue_igdc_asset(m.halfedges, sram::DDG_HALFEDGES * 8);
+        push(CmdOpcode::CMD_DDG_DISPATCH, mode, uint32_t(m.vertices.size()), {sram::DDG_VERTS, sram::DDG_HALFEDGES});
+    }
+    // Tessellates the bound mesh and binds the result. The output count is only known to the
+    // hardware, so it is taken from there unless refined_tri_count says otherwise.
+    void enqueue_ddg_tessellate(uint32_t coarse_tri_count, uint32_t refined_vbo_byte_offset = 0x04000, uint32_t refined_tri_count = 0) {
+        push(CmdOpcode::CMD_DDG_DISPATCH, DDG_TESSELLATE, coarse_tri_count, {refined_vbo_byte_offset >> 3});
+        push(CmdOpcode::CMD_BIND_MESH, refined_tri_count ? 0 : 1, 0, {refined_vbo_byte_offset >> 3, refined_tri_count});
+    }
+
+    static SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_t max_leaf_tris = 2) {
+        struct TriInfo { uint32_t idx; uint16_t lo[3], hi[3]; float c[3]; };
+        struct Box {
+            uint16_t lo[3]{0xFFFF, 0xFFFF, 0xFFFF}, hi[3]{0, 0, 0};
+            void grow(const TriInfo& t) { for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], t.lo[k]); hi[k] = std::max(hi[k], t.hi[k]); } }
+            float area() const {
+                const float d[3] = {float(hi[0] - lo[0]) + 1.0f, float(hi[1] - lo[1]) + 1.0f, float(hi[2] - lo[2]) + 1.0f};
+                return 2.0f * (d[0] * d[1] + d[1] * d[2] + d[2] * d[0]);
+            }
+        };
+        constexpr uint32_t MAX_NODES = 8192, MAX_TRIS = 0x7FFF;
+        SahBvhBuildResult res;
+        const uint32_t ntris = static_cast<uint32_t>(verts.size() / 3);
+        if (ntris == 0) return res;
+        if (ntris > MAX_TRIS) throw std::runtime_error("too many triangles for one BVH");
+        if (max_leaf_tris == 0) max_leaf_tris = 1;
+
+        std::vector<TriInfo> tris(ntris);
+        for (uint32_t i = 0; i < ntris; ++i) {
+            const Vertex *v = &verts[i * 3];
+            const uint16_t p[3][3] = {{v[0].x, v[0].y, v[0].z}, {v[1].x, v[1].y, v[1].z}, {v[2].x, v[2].y, v[2].z}};
+            tris[i].idx = i;
+            for (int k = 0; k < 3; ++k) {
+                tris[i].lo[k] = std::min({p[0][k], p[1][k], p[2][k]}); tris[i].hi[k] = std::max({p[0][k], p[1][k], p[2][k]});
+                tris[i].c[k] = (float(p[0][k]) + p[1][k] + p[2][k]) / 3.0f;
+            }
+        }
+        auto put_node = [&](size_t id, const Box& b, uint32_t left, uint32_t right, bool leaf) {
+            res.bvh_nodes[id * 2] = (uint64_t(left >> 8) << 56) | (uint64_t(right >> 7) << 48) | (uint64_t(b.lo[2]) << 32) | (uint64_t(b.lo[1]) << 16) | b.lo[0];
+            res.bvh_nodes[id * 2 + 1] = (uint64_t(left & 0xFF) << 56) | (uint64_t((leaf ? 0x80 : 0) | (right & 0x7F)) << 48) |
+                                        (uint64_t(b.hi[2]) << 32) | (uint64_t(b.hi[1]) << 16) | b.hi[0];
+        };
+        auto sort_axis = [&](uint32_t b, uint32_t e, int axis) {
+            std::stable_sort(tris.begin() + b, tris.begin() + e, [axis](const TriInfo& p, const TriInfo& q) { return p.c[axis] < q.c[axis]; });
+        };
+        std::vector<uint32_t> order;
+        auto build = [&](auto& self, uint32_t begin, uint32_t end, uint32_t depth) -> uint32_t {
+            Box box;
+            for (uint32_t i = begin; i < end; ++i) box.grow(tris[i]);
+            const uint32_t id = static_cast<uint32_t>(res.bvh_nodes.size() / 2), count = end - begin;
+            res.bvh_nodes.resize(res.bvh_nodes.size() + 2);
+            if (count <= max_leaf_tris || depth >= 28 || id + 2 * count >= MAX_NODES) {   // 28: the hardware stack holds 32
+                put_node(id, box, static_cast<uint32_t>(order.size()), count, true);
+                for (uint32_t i = begin; i < end; ++i) order.push_back(tris[i].idx);
+                return id;
+            }
+            float best = std::numeric_limits<float>::max();
+            int best_axis = 0;
+            uint32_t best_mid = begin + count / 2;
+            std::vector<float> right_area(count);
+            for (int axis = 0; axis < 3; ++axis) {
+                sort_axis(begin, end, axis);
+                Box r, l;
+                for (uint32_t i = end - 1; i > begin; --i) { r.grow(tris[i]); right_area[i - begin] = r.area(); }
+                for (uint32_t mid = begin + 1; mid < end; ++mid) {
+                    l.grow(tris[mid - 1]);
+                    const float cost = l.area() * float(mid - begin) + right_area[mid - begin] * float(end - mid);
+                    if (cost < best) { best = cost; best_axis = axis; best_mid = mid; }
+                }
+            }
+            sort_axis(begin, end, best_axis);
+            const uint32_t l = self(self, begin, best_mid, depth + 1), r = self(self, best_mid, end, depth + 1);
+            put_node(id, box, l, r, false);
+            return id;
+        };
+        build(build, 0, ntris, 0);
+        res.ordered_verts.reserve(ntris * 3);
+        for (uint32_t t : order) for (int k = 0; k < 3; ++k) res.ordered_verts.push_back(verts[t * 3 + k]);
+        return res;
+    }
+
+    void enqueue_bind_mesh_with_bvh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
+        const SahBvhBuildResult bvh = build_sah_bvh(verts);
+        if (!bvh.bvh_nodes.empty()) enqueue_igdc_asset(bvh.bvh_nodes, sram::BVH * 8);
+        bind_vertices(bvh.ordered_verts, sram_byte_offset);
+    }
+    // Also drops any earlier BVH, which would not describe this mesh: rays then test every triangle.
+    void enqueue_bind_mesh(const std::vector<Vertex>& verts, uint32_t sram_byte_offset = 0) {
+        enqueue_igdc_asset({0, 0}, sram::BVH * 8);
+        bind_vertices(verts, sram_byte_offset);
+    }
+
+    // ---- Passes ----
+    void enqueue_clear(uint32_t abgr = 0xFF000000u, uint16_t mask = CLEAR_ALL) { push(CmdOpcode::CMD_CLEAR, mask, abgr); }
+    void enqueue_instanced_draw(uint32_t verts, const std::vector<InstanceDesc>& instances, uint32_t flags = DRAW_PLAIN) {
+        if (instances.empty()) return;
+        if (instances.size() > sram::TEXTURE - sram::INSTANCES) throw std::runtime_error("too many instances for one draw");
         std::vector<uint64_t> words;
-        words.reserve(instances.size());
         for (const auto& ins : instances) {
             uint16_t tint = (uint16_t(ins.b5 & 0x1F) << 10) | (uint16_t(ins.g5 & 0x1F) << 5) | uint16_t(ins.r5 & 0x1F);
-            words.push_back((uint64_t(tint) << 48) | (uint64_t(uint16_t(ins.dz)) << 32) |
-                            (uint64_t(uint16_t(ins.dy)) << 16) | uint16_t(ins.dx));
+            words.push_back((uint64_t(tint) << 48) | (uint64_t(uint16_t(ins.dz)) << 32) | (uint64_t(uint16_t(ins.dy)) << 16) | uint16_t(ins.dx));
         }
-        enqueue_igdc_asset(words, 0x40000); // L1 SRAM word 0x08000 = Instance Descriptor Table
-        enqueue_raster_draw(verts, static_cast<uint32_t>(instances.size()));
+        enqueue_igdc_asset(words, sram::INSTANCES * 8);
+        push(CmdOpcode::CMD_DRAW_RASTER, 0, 0, {verts, instances.size() | flags | (1u << 18)});
     }
-    void enqueue_raster_draw(uint32_t verts, uint32_t inst=1) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0)); cmd_.push_back(verts); cmd_.push_back(inst); }
-    void enqueue_raytrace_pass(uint32_t bounces=2) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0)); cmd_.push_back((uint64_t(h_)<<16)|w_); cmd_.push_back(bounces); }
+    // verts = 0 draws the whole bound mesh. With inst > 1 the transforms already in the instance table apply.
+    void enqueue_raster_draw(uint32_t verts, uint32_t inst=1, uint32_t flags = DRAW_PLAIN, uint16_t shader_pc = 0) {
+        push(CmdOpcode::CMD_DRAW_RASTER, 0, 0, {(uint64_t(shader_pc) << 32) | verts, (inst & 0xFFFF) | flags});
+    }
+    // bounces = 0: shadow mask; 1: primary rays; 2 and up: that many path segments.
+    // Colour rays look from the floor plane toward the viewer (what a reflection needs) unless from_camera is set.
+    void enqueue_raytrace_pass(uint32_t bounces=2, bool from_camera=false) {
+        push(CmdOpcode::CMD_TRACE_RAYS, from_camera ? 1 : 0, 0, {(uint64_t(win_.h ? win_.h : h_)<<16)|(win_.w ? win_.w : w_), bounces});
+    }
+
+    // ---- Large targets ----
+    // The on-chip buffers hold 16384 pixels. For a larger target, draw the scene once per window.
+    void enqueue_set_window(const Window& w) { win_ = w; push(CmdOpcode::CMD_SET_WINDOW, 0, 0, {(uint64_t(w.h) << 48) | (uint64_t(w.w) << 32) | (uint64_t(w.y) << 16) | w.x}); }
+    void enqueue_full_window() { enqueue_set_window({0, 0, 0, 0}); }
+    std::vector<Window> windows(uint16_t size = 128) const {
+        std::vector<Window> out;
+        for (uint32_t y = 0; y < h_; y += size) for (uint32_t x = 0; x < w_; x += size)
+            out.push_back({uint16_t(x), uint16_t(y), uint16_t(std::min<uint32_t>(size, w_ - x)), uint16_t(std::min<uint32_t>(size, h_ - y))});
+        return out;
+    }
+
+    // Submits everything queued, waits for it and reads the framebuffer back. On a timeout
+    // completed_fence is lower than last_fence().
     RenderTelemetry flush_and_present(std::vector<uint32_t>& rgba, uint32_t timeout=2000000) {
-        uint32_t fid = fence_++; cmd_.push_back(pack_cmd(CmdOpcode::CMD_FENCE, 0, 0, fid));
-        for (uint64_t w : cmd_) { bus_.dma_write(ring_ + uint64_t(tail_&(rwords_-1))*8ULL, &w, 8); tail_++; }
+        const uint32_t fid = fence_++; push(CmdOpcode::CMD_FENCE, 0, fid);
+        uint32_t spent = 0;
+        auto step = [&] { if (bus_.advance_clock) bus_.advance_clock(64); spent += 64; return spent < timeout; };
+        bool alive = true;
+        for (uint64_t w : cmd_) {
+            while (alive && tail_ - read_mmio(MmioReg::RING_HEAD) >= rwords_) { write_mmio(MmioReg::RING_TAIL, tail_); alive = step(); }
+            if (!alive) break;
+            bus_.dma_write(ring_ + uint64_t(tail_&(rwords_-1))*8ULL, &w, 8); tail_++;
+        }
         cmd_.clear(); write_mmio(MmioReg::RING_TAIL, tail_);
-        for (uint32_t c=0; c<timeout; c+=64) { if (bus_.advance_clock) bus_.advance_clock(64); if (read_mmio(MmioReg::FENCE_VALUE)>=fid) break; }
+        while (alive && int32_t(read_mmio(MmioReg::FENCE_VALUE) - fid) < 0) alive = step();
+        if (alive) { asset_cur_ = asset_base_; shd_cur_ = shd_base_; }     // everything uploaded for this batch has been read
         rgba.resize(size_t(w_)*h_); if (bus_.dma_read) bus_.dma_read(fb_, rgba.data(), rgba.size()*4);
-        return {read_mmio(MmioReg::FENCE_VALUE), read_mmio(MmioReg::PERF_CYCLES), read_mmio(MmioReg::PERF_RAYS), read_mmio(MmioReg::SHADER_OUT_LO), uint8_t(read_mmio(MmioReg::ACTIVE_CORES))};
+        return {read_mmio(MmioReg::FENCE_VALUE), read_mmio(MmioReg::PERF_CYCLES), read_mmio(MmioReg::PERF_RAYS), read_mmio(MmioReg::SHADER_OUT_LO), uint8_t(read_mmio(MmioReg::ACTIVE_CORES) >> 8)};
     }
+    uint32_t last_fence() const { return fence_ - 1; }
+    // Error bits raised since the last call: 2 = bad asset, 4 = bad command, shader fault or bad mesh, 32 = target over 16384 pixels
+    uint32_t take_errors() { const uint32_t e = read_mmio(MmioReg::IRQ_STATUS) & 0x26u; if (e) write_mmio(MmioReg::IRQ_STATUS, e); return e; }
     uint32_t read_mmio(MmioReg r) const { return bus_.mmio_read(uint32_t(r)); }
     void write_mmio(MmioReg r, uint32_t v) { bus_.mmio_write(uint32_t(r), v); }
+
 private:
-    HardwareBus bus_; uint64_t ring_, asset_base_, asset_cur_, shd_, fb_; uint32_t rwords_, tail_{0}, fence_{1}; uint16_t w_{0}, h_{0}; std::vector<uint64_t> cmd_;
+    void push(CmdOpcode op, uint16_t flags, uint32_t imm, std::initializer_list<uint64_t> payload = {}) {
+        cmd_.push_back(pack_cmd(op, uint8_t(payload.size()), flags, imm)); cmd_.insert(cmd_.end(), payload.begin(), payload.end());
+    }
+    uint64_t upload(const void* p, size_t bytes) { const uint64_t src = asset_cur_; bus_.dma_write(src, p, bytes); asset_cur_ += (bytes+63ULL)&~63ULL; return src; }
+    void bind_vertices(const std::vector<Vertex>& verts, uint32_t sram_byte_offset) {
+        std::vector<uint64_t> vbo;
+        vbo.reserve(verts.size() * 2);
+        for (const auto& vt : verts) {
+            vbo.push_back((uint64_t(vt.z) << 32) | (uint64_t(vt.y) << 16) | vt.x);
+            vbo.push_back((uint64_t(vt.abgr) << 32) | (uint64_t(vt.v) << 16) | vt.u);
+        }
+        if (sram_byte_offset / 8 + vbo.size() > sram::INSTANCES) throw std::runtime_error("mesh does not fit in the vertex region of L1 SRAM");
+        enqueue_igdc_asset(vbo, sram_byte_offset);
+        push(CmdOpcode::CMD_BIND_MESH, 0, 0, {sram_byte_offset >> 3, verts.size() / 3});
+    }
+
+    HardwareBus bus_; uint64_t ring_, asset_base_, asset_cur_, shd_base_, shd_cur_, fb_; uint32_t rwords_, tail_{0}, fence_{1}; uint16_t w_{0}, h_{0}; Window win_{0, 0, 0, 0}; std::vector<uint64_t> cmd_;
 };
 } // namespace bwgf::gpu

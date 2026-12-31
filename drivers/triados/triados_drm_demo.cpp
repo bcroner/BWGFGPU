@@ -1,12 +1,10 @@
+// TriadOS DRM/KMS demo: allocates GEM buffers, renders to a back buffer through the command ring,
+// flips to it, then scans it out over TMDS with audio. Writes triados_drm_frame.ppm (read back from
+// the display link, not from memory) and exits non-zero if anything is wrong.
 #include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <fstream>
 #include <sstream>
-#include <unordered_map>
-#include <vector>
-#include "Vbwgfgpu_top.h"
-#include "verilated.h"
+#include "../../tb/sim_harness.hpp"
 #include "bwgfgpu_drm.hpp"
 #include "../../include/BWGFGraphics/BWGFGPUAdapter.hpp"
 
@@ -29,13 +27,11 @@ static uint64_t pack_bvh_max(uint8_t left_or_first, uint8_t right_or_count, uint
            (uint64_t(max_z) << 32) | (uint64_t(max_y) << 16) | max_x;
 }
 
-static std::vector<uint64_t> pack_bdb_raw(const std::vector<uint64_t>& raw) {
-    std::vector<uint64_t> out;
-    out.reserve(raw.size() + 2);
-    out.push_back((uint64_t(raw.size() * 8) << 32) | 0x42444231ULL); // "BDB1" header
-    out.push_back((uint64_t(raw.size()) << 16) | 0x0000ULL);          // Chunk type 0 = raw u64 words
-    out.insert(out.end(), raw.begin(), raw.end());
-    return out;
+static uint8_t tmds_decode(uint16_t s) {
+    const uint8_t q = uint8_t(s >> 9 & 1 ? ~s : s);
+    uint8_t d = q & 1;
+    for (int i = 1; i < 8; ++i) d |= uint8_t(((q >> i ^ q >> (i - 1) ^ !(s >> 8 & 1)) & 1) << i);
+    return d;
 }
 
 static uint64_t pack_inst_desc(int16_t dx, int16_t dy, int16_t dz, uint8_t r5, uint8_t g5, uint8_t b5) {
@@ -46,30 +42,9 @@ static uint64_t pack_inst_desc(int16_t dx, int16_t dy, int16_t dz, uint8_t r5, u
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    Vbwgfgpu_top rtl;
-    std::unordered_map<uint64_t, uint64_t> phys_ram;
-
-    auto tick = [&]() {
-        rtl.clk = 0; rtl.eval(); rtl.dma_rd_valid = 0;
-        if (rtl.dma_rd_req) { rtl.dma_rd_valid = 1; rtl.dma_rd_data = phys_ram[rtl.dma_rd_addr]; }
-        if (rtl.fb_wr_req && rtl.fb_wr_ready) phys_ram[rtl.fb_wr_addr] = rtl.fb_wr_data;
-        rtl.clk = 1; rtl.eval();
-    };
-    rtl.rst_n = 0; rtl.fb_wr_ready = 1;
-    for (int i = 0; i < 4; ++i) tick();
-    rtl.rst_n = 1; tick();
-
-    BusOps bus {
-        .mmio_wr = [&](uint32_t o, uint32_t v) { rtl.mmio_valid=1; rtl.mmio_we=1; rtl.mmio_addr=o&0xFFF; rtl.mmio_wdata=v; tick(); rtl.mmio_valid=0; rtl.mmio_we=0; },
-        .mmio_rd = [&](uint32_t o) -> uint32_t { rtl.mmio_valid=1; rtl.mmio_we=0; rtl.mmio_addr=o&0xFFF; rtl.eval(); uint32_t v=rtl.mmio_rdata; rtl.mmio_valid=0; return v; },
-        .dma_write = [&](uint64_t p, const void* s, size_t n) {
-            for (size_t i = 0; i < n; i += 8) { uint64_t w=0; std::memcpy(&w, static_cast<const uint8_t*>(s)+i, std::min<size_t>(8, n-i)); phys_ram[p+i]=w; }
-        },
-        .dma_read = [&](uint64_t p, void* d, size_t n) {
-            for (size_t i = 0; i < n; i += 4) { uint32_t px = uint32_t(phys_ram[p+i]); std::memcpy(static_cast<uint8_t*>(d)+i, &px, 4); }
-        },
-        .step_cycles = [&](uint32_t n) { for (uint32_t i = 0; i < n; ++i) tick(); }
-    };
+    bwgf::sim::GpuSim sim(/*read latency*/ 8, /*write stalls, percent*/ 10);
+    auto& rtl = sim.top;
+    BusOps bus = sim.bus<BusOps>();
 
     constexpr uint16_t W = 128, H = 128;
     TriadDrmDevice drm(bus);
@@ -119,6 +94,7 @@ int main(int argc, char** argv) {
     // Compile & upload shaders/textured_tile.bwgsl into shader GEM BO
     std::ifstream ifs("shaders/textured_tile.bwgsl");
     std::ostringstream ss; ss << ifs.rdbuf();
+    if (ss.str().empty()) { std::fprintf(stderr, "run from the repository root\n"); return 1; }
     auto ir = bwgf::gpu::assemble_bwgsl(ss.str());
     drm.gem_write(shd_bo.handle, ir.data(), ir.size() * 8);
 
@@ -132,19 +108,20 @@ int main(int argc, char** argv) {
 
     constexpr uint16_t UV = 63 << 8;
     std::vector<uint64_t> floor_vbo = {
-        pack_vtx_pos(32, 16, 0x7800),  pack_vtx_attr(0, 0, 0xFFFFFFFF),
-        pack_vtx_pos(96, 16, 0x7800),  pack_vtx_attr(UV, 0, 0xFFFFFFFF),
-        pack_vtx_pos(124, 120, 0x2800),pack_vtx_attr(UV, UV, 0xFFFFFFFF),
-        pack_vtx_pos(32, 16, 0x7800),  pack_vtx_attr(0, 0, 0xFFFFFFFF),
-        pack_vtx_pos(124, 120, 0x2800),pack_vtx_attr(UV, UV, 0xFFFFFFFF),
-        pack_vtx_pos(4, 120, 0x2800),  pack_vtx_attr(0, UV, 0xFFFFFFFF)
+        pack_vtx_pos(32, 16, 0x5DC0),  pack_vtx_attr(0, 0, 0xFFFFFFFF),
+        pack_vtx_pos(96, 16, 0x5DC0),  pack_vtx_attr(UV, 0, 0xFFFFFFFF),
+        pack_vtx_pos(124, 120, 0x3200),pack_vtx_attr(UV, UV, 0xFFFFFFFF),
+        pack_vtx_pos(32, 16, 0x5DC0),  pack_vtx_attr(0, 0, 0xFFFFFFFF),
+        pack_vtx_pos(124, 120, 0x3200),pack_vtx_attr(UV, UV, 0xFFFFFFFF),
+        pack_vtx_pos(4, 120, 0x3200),  pack_vtx_attr(0, UV, 0xFFFFFFFF)
     };
     drm.gem_write(floor_bo.handle, floor_vbo.data(), floor_vbo.size() * 8);
 
+    // Boxes around the tessellated crystal, with room for its curvature displacement
     std::vector<uint64_t> bvh_nodes = {
-        pack_bvh_min(14, 24, 0x1800), pack_bvh_max(1, 2, 114, 110, 0x2C00),
-        pack_bvh_min(14, 24, 0x1800), pack_bvh_max(0, 0x80 | 2, 114, 80, 0x2C00),
-        pack_bvh_min(14, 56, 0x1800), pack_bvh_max(2, 0x80 | 2, 114, 110, 0x2C00)
+        pack_bvh_min(14, 24, 0x1400), pack_bvh_max(1, 2, 114, 110, 0x2C00),
+        pack_bvh_min(14, 24, 0x1400), pack_bvh_max(0, 0x80 | 2, 114, 90, 0x2C00),
+        pack_bvh_min(14, 44, 0x1400), pack_bvh_max(2, 0x80 | 2, 114, 110, 0x2C00)
     };
     drm.gem_write(bvh_bo.handle, bvh_nodes.data(), bvh_nodes.size() * 8);
 
@@ -165,39 +142,38 @@ int main(int argc, char** argv) {
     };
     drm.gem_write(inst_bo.handle, inst_table.data(), inst_table.size() * 8);
 
-    // 2. KMS Page-Flip CRTC to back_fb GEM BO before rendering
-    DrmModePageFlip flip{back_fb.handle, 0};
-    drm.ioctl(DrmIoctl::MODE_PAGE_FLIP, &flip);
-
-    // 3. Build userspace command ring batch: IGDC DMA -> DDG Tessellation -> 2-Bounce RT -> Shadow RT -> Rasterizer
-    std::vector<uint64_t> cmds = {
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (5440 * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), shd_bo.dma_paddr, ir.size(),
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x1000 >> 3, 1,
-        pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH,0, 4, 1), // Subdivide 1 -> 4 displaced tris at L1 0x04000 (word 0x0800)
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
-        pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 2, // 2-bounce specular reflection
-        pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS,  2, 0, 0), (uint64_t(H) << 16) | W, 0, // 3D shadow mask
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), floor_bo.dma_paddr, (0x0000ULL << 32) | (floor_vbo.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0000, 2,
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 0x10001,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), bvh_bo.dma_paddr, (0x80000ULL << 32) | (bvh_nodes.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0800, 4,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), inst_bo.dma_paddr, (0x40000ULL << 32) | (inst_table.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 12, 4,
-        pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), pierce_bo.dma_paddr, (0x06000ULL << 32) | (pierce.size() * 8),
-        pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x0C00, 1,
-        pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 3, 3
+    // 2. Build the command batch: render target -> assets -> tessellation -> reflections -> shadows -> draws
+    auto asset = [](const DrmBwgfGemCreate& bo, uint64_t sram_byte, size_t bytes) {
+        return std::vector<uint64_t>{pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, bwgf::hw::ASSET_RAW, 0), bo.dma_paddr, sram_byte << 32 | bytes};
     };
+    std::vector<uint64_t> cmds;
+    auto add = [&](const std::vector<uint64_t>& w) { cmds.insert(cmds.end(), w.begin(), w.end()); };
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_TARGET, 2, 0, 0), back_fb.dma_paddr, uint64_t(H) << 16 | W});
+    add(asset(tex_bo, 0x60000, tex.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), shd_bo.dma_paddr, ir.size()});
+    add(asset(mesh_bo, 0x1000, hero.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 0, 0), 0x1000 >> 3, 1});
+    add({pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH, 1, bwgf::hw::DDG_TESSELLATE, 1), 0x0800});     // 1 -> 4 displaced triangles
+    add(asset(bvh_bo, 0x80000, bvh_nodes.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 1, 0), 0x0800, 0});                            // flag 1: triangle count from the tessellator
+    add({pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0), uint64_t(H) << 16 | W, 2});            // primary + one reflection
+    add({pack_cmd_header(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0), uint64_t(H) << 16 | W, 0});            // shadow mask
+    add(asset(floor_bo, 0x0000, floor_vbo.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 0, 0), 0x0000, 2});
+    add({pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 6, 1 | bwgf::hw::DRAW_CLEAR_AND_SHADE});
+    add(asset(inst_bo, 0x40000, inst_table.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 1, 0), 0x0800, 0});
+    add({pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 0, inst_table.size()});
+    add(asset(pierce_bo, 0x06000, pierce.size() * 8));
+    add({pack_cmd_header(CmdOpcode::CMD_BIND_MESH, 2, 0, 0), 0x0C00, 1});
+    add({pack_cmd_header(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0), 3, 1});
 
     DrmBwgfSubmit sub{cmds.data(), static_cast<uint32_t>(cmds.size()), 0};
     drm.ioctl(DrmIoctl::BWGF_SUBMIT, &sub);
 
     DrmBwgfWaitFence wait{sub.out_fence, 64'000'000, false};
     if (drm.ioctl(DrmIoctl::BWGF_WAIT_FENCE, &wait) != 0) {
-        std::fprintf(stderr, "TriadDrmDevice: fence %u timed out (RING_HEAD=%u/%zu, IRQ=0x%X, RAYS=%u, CYCLES=%u)\n", sub.out_fence, bus.mmio_rd(0x02C), cmds.size()+1, bus.mmio_rd(0x00C), bus.mmio_rd(0x074), bus.mmio_rd(0x070));
+        std::fprintf(stderr, "TriadDrmDevice: fence %u failed (RING_HEAD=%u/%zu, IRQ=0x%X, RAYS=%u, CYCLES=%u)\n", sub.out_fence, bus.mmio_rd(0x02C), cmds.size()+1, bus.mmio_rd(0x00C), bus.mmio_rd(0x074), bus.mmio_rd(0x070));
         return 2;
     }
 
@@ -206,6 +182,10 @@ int main(int argc, char** argv) {
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_cyc);
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_rays);
     drm.ioctl(DrmIoctl::BWGF_GET_PARAM, &p_cores);
+
+    // 3. Show the finished frame
+    DrmModePageFlip flip{back_fb.handle, 0};
+    drm.ioctl(DrmIoctl::MODE_PAGE_FLIP, &flip);
 
     // Allocate 256-word stereo PCM audio ring GEM BO & submit via DRM_IOCTL_BWGF_AUDIO_SUBMIT
     DrmBwgfGemCreate aud_bo{256 * 8};
@@ -221,33 +201,29 @@ int main(int argc, char** argv) {
         pcm_ring[i] = (uint64_t(s1) << 32) | s0;
     }
     drm.gem_write(aud_bo.handle, pcm_ring.data(), pcm_ring.size() * 8);
-    DrmBwgfAudioSubmit aud_sub{aud_bo.handle, 128, 16};
+    DrmBwgfAudioSubmit aud_sub{aud_bo.handle, 128, 1};
     drm.ioctl(DrmIoctl::BWGF_AUDIO_SUBMIT, &aud_sub);
 
-    // Enable HDMI/DP TMDS Scanout PHY (GPU_CTRL = 0x5) & stream synchronized A/V DMA packets for 1 full frame
-    bus.mmio_wr(0x008, 0x5);
-    uint32_t tmds_active_px = 0, vsync_pulses = 0, hdmi_aud_pkts = 0;
-    uint16_t last_tmds0 = 0;
-    for (uint32_t c = 0; c < 40000; ++c) {
-        tick();
-        if (rtl.hdmi_de) { tmds_active_px++; last_tmds0 = rtl.hdmi_tmds_ch0; }
-        if (rtl.hdmi_aud_pkt_valid) { hdmi_aud_pkts++; }
-        if (rtl.hdmi_vsync_irq) { vsync_pulses++; break; }
-    }
-    bus.mmio_wr(0x008, 0x1);
-    uint32_t aud_samples = bus.mmio_rd(0x098);
-
-    std::printf("[TriadOS A/V DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | HDMI_DE_Px=%u | VSYNC=%u | AudPkts=%u (Samples=%u) | Cycles=%u\n",
-                p_id.value, sub.out_fence, p_rays.value, tmds_active_px, vsync_pulses, hdmi_aud_pkts, aud_samples, p_cyc.value);
+    // 4. Scan out one whole frame with audio and decode it at the far end of the link
+    std::vector<uint32_t> link;
+    uint32_t audio_packets = 0, vblanks = 0;
+    sim.on_cycle = [&] {
+        if (rtl.hdmi_vsync_irq) ++vblanks;
+        if (rtl.hdmi_de && vblanks == 0) link.push_back(0xFF000000u | tmds_decode(rtl.hdmi_tmds_ch0) << 16 | tmds_decode(rtl.hdmi_tmds_ch1) << 8 | tmds_decode(rtl.hdmi_tmds_ch2));
+        audio_packets += rtl.hdmi_aud_pkt_valid;
+    };
+    bus.mmio_wr(uint32_t(MmioReg::GPU_CTRL), 0x5);
+    for (uint32_t c = 0; c < 60000 && (vblanks == 0 || audio_packets < 256); ++c) sim.tick();
+    sim.on_cycle = nullptr;
+    bus.mmio_wr(uint32_t(MmioReg::GPU_CTRL), 0x1);
 
     std::vector<uint32_t> fb;
     drm.read_scanout(fb);
-    FILE* fp = fopen("triados_drm_frame.ppm", "wb");
-    fprintf(fp, "P6\n%u %u\n255\n", W, H);
-    for (uint32_t px : fb) {
-        uint8_t rgb[3] = { uint8_t(px & 0xFF), uint8_t((px >> 8) & 0xFF), uint8_t((px >> 16) & 0xFF) };
-        fwrite(rgb, 1, 3, fp);
-    }
-    fclose(fp);
-    return 0;
+    const bool scene = fb[2 * W + 2] == 0xFF6E381C && fb[118 * W + 110] != 0xFF6E381C && (fb[40 * W + 25] & 0xFF) > 100;
+    const bool ok = p_id.value == bwgf::hw::GPU_ID_EXPECTED && p_rays.value > 5u * W * H && link == fb && audio_packets == 256 && scene;
+    std::printf("[TriadOS DRM/KMS] fence %u | rays %u | cycles %u | frame over TMDS %s | audio packets %u of 256 | %s\n",
+                sub.out_fence, p_rays.value, p_cyc.value, link == fb ? "matches memory" : "DIFFERS", audio_packets, ok ? "PASS" : "FAIL");
+    link.resize(size_t(W) * H);
+    bwgf::sim::write_ppm("triados_drm_frame.ppm", link, W, H);
+    return ok ? 0 : 3;
 }
