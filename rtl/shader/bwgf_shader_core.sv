@@ -27,6 +27,9 @@ module bwgf_shader_core (
     output logic         sram_we,
     output logic [17:0]  sram_addr,
     output logic [63:0]  sram_wdata,
+    output logic         sram_lock,     // keep the scratchpad for this core until released
+    output logic         at_barrier,    // waiting for the other cores
+    input  logic         barrier_open,
     input  logic         sram_grant,
     input  logic [63:0]  sram_rdata
 );
@@ -36,8 +39,8 @@ module bwgf_shader_core (
 
     always_ff @(posedge clk) if (icache_we) icache[icache_waddr] <= icache_wdata;
 
-    typedef enum logic [3:0] {
-        IDLE, FETCH, DECODE_EXEC, MEM_WAIT,
+    typedef enum logic [4:0] {
+        IDLE, FETCH, DECODE_EXEC, MEM_WAIT, ATOMIC_RD, ATOMIC_WR, BARRIER, SEQ_START, SEQ_WAIT,
         TEX_RD00, TEX_WT00, TEX_RD10, TEX_WT10, TEX_RD01, TEX_WT01, TEX_RD11, TEX_WT11, TEX_BLEND, REFL_WAIT,
         WRITEBACK, HALTED
     } state_t;
@@ -70,6 +73,83 @@ module bwgf_shader_core (
         vec_mul_q16 = {p3[47:16], p2[47:16], p1[47:16], p0[47:16]};
     endfunction
 
+    // One lane at a time through the shared sequential units. seq_op: 0 divide, 1 square root, 2 log2, 3 exp2
+    logic [1:0]  seq_op, seq_lane, seq_last;
+    logic [31:0] seq_a, seq_b;
+    logic [47:0] div_num, div_den;
+    logic [23:0] root;
+    logic signed [47:0] quot;
+    logic signed [31:0] le_y;
+    logic        div_done, sqrt_done, le_done;
+    wire         seq_go = (state == SEQ_START);
+    wire [1:0]   div_mode = imm32[1:0];                 // 0 Q16.16, 1 signed integer, 2 unsigned integer
+    assign seq_a = vrf[src0][{seq_lane, 5'd0} +: 32];
+    assign seq_b = vrf[src1][{seq_lane, 5'd0} +: 32];
+    always_comb begin
+        div_den = (div_mode == 2'd2) ? {16'd0, seq_b} : {{16{seq_b[31]}}, seq_b};
+        case (div_mode)
+            2'd0:    div_num = {seq_a, 16'd0};
+            2'd2:    div_num = {16'd0, seq_a};
+            default: div_num = {{16{seq_a[31]}}, seq_a};
+        endcase
+    end
+    bwgf_seq_div #(.W(48)) u_div (.clk, .rst_n, .start(seq_go && seq_op == 2'd0), .num(div_num), .den(div_den), .done(div_done), .quot(quot));
+    bwgf_seq_sqrt #(.N(24)) u_sqrt (.clk, .rst_n, .start(seq_go && seq_op == 2'd1), .x(seq_a[31] ? 48'd0 : {seq_a, 16'd0}), .done(sqrt_done), .root(root));
+    bwgf_seq_log2exp2 u_le (.clk, .rst_n, .start(seq_go && seq_op[1]), .is_exp(seq_op[0]), .x(seq_a), .done(le_done), .y(le_y));
+    wire         quot_fits = (quot[47:31] == '0) || (&quot[47:31]);
+    logic [31:0] seq_y;
+    always_comb begin
+        case (seq_op)
+            2'd0:    seq_y = (div_mode != 2'd0 || quot_fits) ? quot[31:0] : (quot[47] ? 32'h80000000 : 32'h7FFFFFFF);
+            2'd1:    seq_y = {8'd0, root};
+            default: seq_y = le_y;
+        endcase
+    end
+
+    function automatic logic [127:0] vec_min(input logic [127:0] a, input logic [127:0] b);
+        for (int i = 0; i < 4; i++) vec_min[i*32 +: 32] = ($signed(b[i*32 +: 32]) < $signed(a[i*32 +: 32])) ? b[i*32 +: 32] : a[i*32 +: 32];
+    endfunction
+
+    function automatic logic [127:0] vec_max(input logic [127:0] a, input logic [127:0] b);
+        for (int i = 0; i < 4; i++) vec_max[i*32 +: 32] = ($signed(a[i*32 +: 32]) < $signed(b[i*32 +: 32])) ? b[i*32 +: 32] : a[i*32 +: 32];
+    endfunction
+
+    function automatic logic [127:0] vec_imul(input logic [127:0] a, input logic [127:0] b);
+        for (int i = 0; i < 4; i++) vec_imul[i*32 +: 32] = a[i*32 +: 32] * b[i*32 +: 32];
+    endfunction
+
+    // Shift counts are b + bias, modulo 32. kind: 0 left, 1 right, 2 right keeping the sign
+    function automatic logic [127:0] vec_shift(input logic [127:0] a, input logic [127:0] b, input logic [4:0] bias, input logic [1:0] kind);
+        for (int i = 0; i < 4; i++) begin
+            automatic logic [4:0] n = b[i*32 +: 5] + bias;
+            case (kind)
+                2'd0:    vec_shift[i*32 +: 32] = a[i*32 +: 32] << n;
+                2'd1:    vec_shift[i*32 +: 32] = a[i*32 +: 32] >> n;
+                default: vec_shift[i*32 +: 32] = $signed(a[i*32 +: 32]) >>> n;
+            endcase
+        end
+    endfunction
+
+    // Each selector nibble: 0-3 a lane of a, 4-7 a lane of b, 8-15 zero
+    function automatic logic [127:0] vec_shuffle(input logic [127:0] a, input logic [127:0] b, input logic [15:0] sel);
+        for (int i = 0; i < 4; i++) begin
+            automatic logic [3:0] s = sel[i*4 +: 4];
+            vec_shuffle[i*32 +: 32] = s[3] ? 32'd0 : (s[2] ? b[{s[1:0], 5'd0} +: 32] : a[{s[1:0], 5'd0} +: 32]);
+        end
+    endfunction
+
+    // Q16.16 0..1 to 0..255, rounded and clamped
+    function automatic logic [7:0] to_unorm8(input logic [31:0] v);
+        automatic logic [31:0] scaled = ({15'd0, v[16:0]} * 32'd255) + 32'h8000;
+        if (v[31]) return 8'd0;
+        if (v[30:0] >= 31'h10000) return 8'd255;
+        return scaled[23:16];
+    endfunction
+
+    function automatic logic [31:0] from_unorm8(input logic [7:0] c);   // c / 255, exact at both ends
+        return {16'd0, c, c} + {31'd0, c[7]};
+    endfunction
+
     function automatic logic [7:0] bilerp_ch(input logic [7:0] v00, input logic [7:0] v10,
                                              input logic [7:0] v01, input logic [7:0] v11,
                                              input logic [7:0] wx, input logic [7:0] wy);
@@ -85,7 +165,8 @@ module bwgf_shader_core (
         if (!rst_n) begin
             state <= IDLE; pc <= 0; ir <= 0; alu_res <= 0; wb_en <= 0;
             wave_done <= 0; wave_fault <= 0; out_v254 <= 0; retired <= 0;
-            sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0;
+            sram_req <= 0; sram_we <= 0; sram_addr <= 0; sram_wdata <= 0; sram_lock <= 0; at_barrier <= 0;
+            seq_op <= 0; seq_lane <= 0; seq_last <= 0;
         end else begin
             wave_done <= 0; wb_en <= 0;
             case (state)
@@ -107,12 +188,36 @@ module bwgf_shader_core (
                         8'h05: begin alu_res <= vec_add_q16(vec_mul_q16(vrf[src0], vrf[src1]), vrf[imm32[7:0]]); wb_en <= 1; state <= WRITEBACK; end
                         8'h08: begin
                             automatic logic [127:0] m = vec_mul_q16(vrf[src0], vrf[src1]);
-                            alu_res <= {96'd0, $signed(m[31:0]) + $signed(m[63:32]) + $signed(m[95:64])};
+                            alu_res <= {96'd0, m[31:0] + m[63:32] + ((imm32[2:0] == 3'd2) ? 32'd0 : m[95:64]) + ((imm32[2:0] == 3'd4) ? m[127:96] : 32'd0)};
                             wb_en <= 1; state <= WRITEBACK;
                         end
+                        8'h09: begin alu_res <= vec_shuffle(vrf[src0], vrf[src1], imm32[15:0]); wb_en <= 1; state <= WRITEBACK; end
+                        8'h0A: begin
+                            alu_res <= {96'd0, to_unorm8(vrf[src0][127:96]), to_unorm8(vrf[src0][95:64]), to_unorm8(vrf[src0][63:32]), to_unorm8(vrf[src0][31:0])};
+                            wb_en <= 1; state <= WRITEBACK;
+                        end
+                        8'h0B: begin
+                            alu_res <= {from_unorm8(vrf[src0][31:24]), from_unorm8(vrf[src0][23:16]), from_unorm8(vrf[src0][15:8]), from_unorm8(vrf[src0][7:0])};
+                            wb_en <= 1; state <= WRITEBACK;
+                        end
+                        8'h0C: begin alu_res <= vec_min(vrf[src0], vrf[src1]); wb_en <= 1; state <= WRITEBACK; end
+                        8'h0D: begin alu_res <= vec_max(vrf[src0], vrf[src1]); wb_en <= 1; state <= WRITEBACK; end
+                        8'h0E, 8'h0F, 8'h17, 8'h18: begin       // divide, square root, log2, exp2: lanes 0 .. imm[5:4]-1, all four if 0
+                            seq_op   <= (op == 8'h0E) ? 2'd0 : (op == 8'h0F) ? 2'd1 : (op == 8'h17) ? 2'd2 : 2'd3;
+                            seq_lane <= 2'd0; seq_last <= imm32[5:4] - 2'd1; alu_res <= 128'd0; state <= SEQ_START;
+                        end
+                        8'h10: begin alu_res <= vec_imul(vrf[src0], vrf[src1]); wb_en <= 1; state <= WRITEBACK; end
+                        8'h11: begin alu_res <= vrf[src0] & vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
+                        8'h12: begin alu_res <= vrf[src0] | vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
+                        8'h13: begin alu_res <= vrf[src0] ^ vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
+                        8'h14: begin alu_res <= vec_shift(vrf[src0], vrf[src1], imm32[4:0], 2'd0); wb_en <= 1; state <= WRITEBACK; end
+                        8'h15: begin alu_res <= vec_shift(vrf[src0], vrf[src1], imm32[4:0], 2'd1); wb_en <= 1; state <= WRITEBACK; end
+                        8'h16: begin alu_res <= vec_shift(vrf[src0], vrf[src1], imm32[4:0], 2'd2); wb_en <= 1; state <= WRITEBACK; end
                         8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= (op[0] ? 18'h06000 : 18'h04000) + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
+                        8'h46: begin sram_req <= 1; sram_we <= 0; sram_lock <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= ATOMIC_RD; end
+                        8'h54: begin at_barrier <= 1; state <= BARRIER; end
                         8'h45: begin // IR_PBR_GGX: GGX-shaped screen-space highlight, a/(d^2/4 + a), around a light near the target's centre
                             automatic logic [31:0] base_c = vrf[src0][31:0];
                             automatic int gx = int'({16'd0, vrf[src1][47:32]}) - int'({17'd0, fb_width[15:1]});
@@ -162,6 +267,8 @@ module bwgf_shader_core (
                         8'h51: begin alu_res <= (vrf[imm32[7:0]][31:0] != 0) ? vrf[src0] : vrf[src1]; wb_en <= 1; state <= WRITEBACK; end
                         8'h52: begin pc <= pc + 10'd1 + imm32[9:0]; state <= FETCH; end
                         8'h53: begin if (vrf[src0][31:0] != 0) pc <= pc + 10'd1 + imm32[9:0]; state <= FETCH; end
+                        8'h56: begin alu_res <= (vrf[src0][31:0] == vrf[src1][31:0]) ? 128'hFFFFFFFF : 128'd0; wb_en <= 1; state <= WRITEBACK; end
+                        8'h57: begin if (vrf[src0][31:0] == 0) pc <= pc + 10'd1 + imm32[9:0]; state <= FETCH; end
                         8'h55: begin out_v254 <= vrf[254]; state <= FETCH; end
                         8'h5F: begin out_v254 <= vrf[254]; state <= HALTED; end
                         default: begin wave_fault <= 1; state <= HALTED; end
@@ -176,6 +283,20 @@ module bwgf_shader_core (
                     alu_res  <= {96'd0, refl_tex[31:24], bb[7:0], bg[7:0], br[7:0]};
                     wb_en    <= 1'b1;
                     state    <= WRITEBACK;
+                end
+                // The lock keeps the other cores out between the read and the write
+                ATOMIC_RD: if (sram_grant) begin
+                    alu_res <= {96'd0, sram_rdata[31:0]};
+                    sram_we <= 1; sram_wdata <= {sram_rdata[63:32], sram_rdata[31:0] + vrf[src1][31:0]};
+                    state <= ATOMIC_WR;
+                end
+                ATOMIC_WR: if (sram_grant) begin sram_req <= 0; sram_we <= 0; sram_lock <= 0; wb_en <= 1; state <= WRITEBACK; end
+                BARRIER: if (barrier_open) begin at_barrier <= 0; state <= FETCH; end
+                SEQ_START: state <= SEQ_WAIT;
+                SEQ_WAIT: if (div_done || sqrt_done || le_done) begin
+                    alu_res[{seq_lane, 5'd0} +: 32] <= seq_y;
+                    if (seq_lane == seq_last) begin wb_en <= 1; state <= WRITEBACK; end
+                    else begin seq_lane <= seq_lane + 2'd1; state <= SEQ_START; end
                 end
                 MEM_WAIT: if (sram_grant) begin
                     sram_req <= 0;

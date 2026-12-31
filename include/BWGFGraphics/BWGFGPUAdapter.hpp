@@ -48,7 +48,8 @@ enum class CmdOpcode : uint8_t {
     CMD_NOP          = 0x00, CMD_FENCE        = 0x01, CMD_IGDC_DECODE  = 0x02,
     CMD_BIND_SHADER  = 0x03, CMD_BIND_MESH    = 0x04, CMD_DDG_DISPATCH = 0x05,
     CMD_DRAW_RASTER  = 0x06, CMD_TRACE_RAYS   = 0x07, CMD_RUN_SHADER   = 0x08,
-    CMD_SET_WINDOW   = 0x09, CMD_CLEAR        = 0x0A, CMD_BIND_TARGET  = 0x0B
+    CMD_SET_WINDOW   = 0x09, CMD_CLEAR        = 0x0A, CMD_BIND_TARGET  = 0x0B,
+    CMD_DISPATCH_COMPUTE = 0x0C
 };
 
 enum class IrOpcode : uint8_t {
@@ -57,6 +58,9 @@ enum class IrOpcode : uint8_t {
     IR_DOT3        = 0x08, IR_DDG_GAUSS_K = 0x24, IR_DDG_MEAN_H  = 0x25,
     IR_L1_LD4      = 0x40, IR_L1_ST4      = 0x41, IR_TEX_SAMPLE  = 0x43, IR_REFL_BLEND = 0x44, IR_PBR_GGX = 0x45, IR_CMP_LT      = 0x50,
     IR_SEL         = 0x51, IR_JMP         = 0x52, IR_BR_NZ       = 0x53,
+    IR_SHUF = 0x09, IR_PACK = 0x0A, IR_UNPACK = 0x0B, IR_FMIN = 0x0C, IR_FMAX = 0x0D, IR_DIV = 0x0E, IR_SQRT = 0x0F,
+    IR_IMUL = 0x10, IR_AND = 0x11, IR_OR = 0x12, IR_XOR = 0x13, IR_SHL = 0x14, IR_SHR = 0x15, IR_SAR = 0x16, IR_LOG2 = 0x17, IR_EXP2 = 0x18,
+    IR_L1_ATOMIC_ADD = 0x46, IR_BARRIER = 0x54, IR_CMP_EQ = 0x56, IR_BR_Z = 0x57,
     IR_EMIT        = 0x55, IR_HALT        = 0x5F
 };
 
@@ -151,6 +155,16 @@ inline std::vector<uint64_t> assemble_bwgsl(const std::string& source) {
         {"L1_ST4", {IrOpcode::IR_L1_ST4, "abi", 0}},  {"TEX_SAMPLE", {IrOpcode::IR_TEX_SAMPLE, "dai", 0}},
         {"REFL_BLEND", {IrOpcode::IR_REFL_BLEND, "dabi", 0x18000}}, {"PBR_GGX", {IrOpcode::IR_PBR_GGX, "dabi", 48}},
         {"CMP_LT", {IrOpcode::IR_CMP_LT, "dab", 0}},  {"SEL", {IrOpcode::IR_SEL, "dabc", 0}},
+        // Lane shuffles, packing and per-lane math. DOT2/DOT4 are DOT3 with another width; the three divides share an opcode
+        {"DOT2", {IrOpcode::IR_DOT3, "dab", 2}},      {"DOT4", {IrOpcode::IR_DOT3, "dab", 4}},
+        {"SHUF", {IrOpcode::IR_SHUF, "dabi", 0x3210}}, {"PACK", {IrOpcode::IR_PACK, "da", 0}}, {"UNPACK", {IrOpcode::IR_UNPACK, "da", 0}},
+        {"FMIN", {IrOpcode::IR_FMIN, "dab", 0}},      {"FMAX", {IrOpcode::IR_FMAX, "dab", 0}},
+        {"FDIV", {IrOpcode::IR_DIV, "dab", 0}},       {"IDIV", {IrOpcode::IR_DIV, "dab", 1}}, {"UDIV", {IrOpcode::IR_DIV, "dab", 2}},
+        {"SQRT", {IrOpcode::IR_SQRT, "da", 0}},       {"LOG2", {IrOpcode::IR_LOG2, "da", 0}}, {"EXP2", {IrOpcode::IR_EXP2, "da", 0}},
+        {"IMUL", {IrOpcode::IR_IMUL, "dab", 0}},      {"AND", {IrOpcode::IR_AND, "dab", 0}}, {"OR", {IrOpcode::IR_OR, "dab", 0}}, {"XOR", {IrOpcode::IR_XOR, "dab", 0}},
+        {"SHL", {IrOpcode::IR_SHL, "dabi", 0}},       {"SHR", {IrOpcode::IR_SHR, "dabi", 0}}, {"SAR", {IrOpcode::IR_SAR, "dabi", 0}},
+        {"ATOMIC_ADD", {IrOpcode::IR_L1_ATOMIC_ADD, "dabi", 0}}, {"ATOM_ADD", {IrOpcode::IR_L1_ATOMIC_ADD, "dabi", 0}},
+        {"BARRIER", {IrOpcode::IR_BARRIER, "", 0}},   {"CMP_EQ", {IrOpcode::IR_CMP_EQ, "dab", 0}}, {"BR_Z", {IrOpcode::IR_BR_Z, "la", 0}},
         {"JMP", {IrOpcode::IR_JMP, "l", 0}},          {"BR_NZ", {IrOpcode::IR_BR_NZ, "la", 0}},
         {"EMIT", {IrOpcode::IR_EMIT, "", 0}},         {"HALT", {IrOpcode::IR_HALT, "", 0}}
     };
@@ -228,7 +242,7 @@ struct RenderTelemetry {
 // L1 scratchpad layout, 64-bit word addresses (docs/PROGRAMMING.md has the full map)
 namespace sram {
 constexpr uint32_t VBO = 0x00000, TESSELLATED = 0x00800, GAUSS_K = 0x04000, MEAN_H = 0x06000, INSTANCES = 0x08000, TEXTURE = 0x0C000,
-                   BVH = 0x10000, ROP_COLOR = 0x14000, REFLECTION = 0x18000, SHADOW = 0x1C000, DEPTH = 0x20000,
+                   BVH = 0x10000, ROP_COLOR = 0x14000, REFLECTION = 0x18000, SHADOW = 0x1C000, DEPTH = 0x20000, PUSH_CONSTANTS = 0x24000, STORAGE = 0x24100,
                    DDG_VERTS = 0x32000, DDG_HALFEDGES = 0x34000, WORDS = 0x40000;
 }
 
@@ -351,6 +365,21 @@ public:
         push(CmdOpcode::CMD_BIND_SHADER, 0, slot, {shd_cur_, ir.size()});
         shd_cur_ += (ir.size()*8+63ULL)&~63ULL;
         return true;
+    }
+    // Instructions already compiled, for example by `bwgslc --target=bwgfgpu`
+    void enqueue_shader_code(const std::vector<uint64_t>& code, uint16_t slot = 0) {
+        if (code.empty() || slot + code.size() > 1024) throw std::runtime_error("shader does not fit in the instruction cache at this slot");
+        bus_.dma_write(shd_cur_, code.data(), code.size() * 8);
+        push(CmdOpcode::CMD_BIND_SHADER, 0, slot, {shd_cur_, code.size()});
+        shd_cur_ += (code.size() * 8 + 63ULL) & ~63ULL;
+    }
+    // Runs the program at pc once per point of an x * y * z grid. v250 = {0, z, y, x} as integers.
+    void enqueue_compute(uint16_t x, uint16_t y = 1, uint16_t z = 1, uint16_t pc = 0) {
+        push(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, pc, {uint64_t(z) << 32 | uint64_t(y) << 16 | x});
+    }
+    // 32-bit words that compiled BWGSL reads with push_u32, push_i32 and push_f32 (Q16.16 for push_f32)
+    void enqueue_push_constants(const std::vector<uint32_t>& words) {
+        enqueue_igdc_asset(std::vector<uint64_t>(words.begin(), words.end()), sram::PUSH_CONSTANTS * 8);
     }
     void enqueue_shader_wavefronts(uint16_t pc=0, uint8_t cnt=8) { push(CmdOpcode::CMD_RUN_SHADER, cnt&0xF, pc); }
 

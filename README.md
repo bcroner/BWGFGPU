@@ -9,6 +9,7 @@ brew install verilator   # Ubuntu: sudo apt-get install -y verilator build-essen
 
 make test                # every unit against a C++ reference model
 make test T=raster       # only the tests whose name contains "raster"
+make bwgsl               # BWGSL compiled by BWGFGraphics, on the GPU and on its reference VM
 make demos               # the four programs below
 make all                 # lint, assembler, tests, demos
 ```
@@ -34,7 +35,7 @@ Each one checks its own result and exits non-zero if it is wrong.
 | `ddg/ddg_core` | Adaptive 1-to-4 tessellation with displacement |
 | `rt/bvh_rt_unit` | Exact integer BVH and triangle tests, closest hit, reflections about the surface normal with Schlick Fresnel, soft shadow mask |
 | `raster/tile_rasterizer` | 4× edge coverage, perspective-correct colour and UV, depth, instancing, blending, shadows |
-| `shader/` | Eight fixed-point SIMD cores with bilinear mipmapped texturing |
+| `shader/` | Eight fixed-point SIMD cores with lane shuffles, division, roots, logarithms, atomics, barriers and bilinear mipmapped texturing |
 | `display/bwgf_hdmi_phy` | Tear-free scanout to TMDS |
 | `audio/bwgf_av_dma_engine` | PCM ring to I2S and audio packets |
 
@@ -53,7 +54,8 @@ Registers, command formats, memory map and instruction set: **[docs/PROGRAMMING.
 * **128×128 pixels per window** (16,384), set by on-chip memory. Larger targets are drawn in windows, repeating the scene for each.
 * **Coded IGDC archives are decompressed in software.** The hardware reads stored ones and reports an error for the rest.
 * **Video is DVI-style TMDS** at one pixel per core clock. Audio packets come out on a separate port, not inside HDMI data islands.
-* **The assembler reads this GPU's own assembly**, not the BWGSL language that `bwgslc` compiles. Lowering `bwgslc` IR to this instruction set is still to be written.
+* **BWGSL runs as `@fragment` and `@compute` only**, compiled with `bwgslc --target=bwgfgpu`. A pixel receives its texture coordinate, position and vertex colour. Normals, curvature and world position do not reach it, so shaders that shade by geometry need the rasterizer to carry more attributes first.
+* **`make synth` needs a Yosys with a full SystemVerilog front end.** The stock parser stops at the first file.
 * Adaptive tessellation does not stitch neighbours, so cracks can appear between split and unsplit triangles. `PBR_GGX` is a screen-space highlight, not a full lighting model.
 
 ## License

@@ -1,10 +1,8 @@
-; BWGFGPU GPGPU Compute Shader: 8-Core Parallel L1 Shared Memory Atomic Reduction + Barrier (v1.7.0)
-;   Each of the 8 SIMD shader cores atomically adds 1 into L1 SRAM word 0x03F00,
-;   synchronizes at a wavefront BARRIER, and writes final atomic ticket to v254.
-
-MOV        v1, v255, 0x0000
-MOV        v2, v255, 0x0001
-ATOMIC_ADD v3, v1, v2, 0x03F00
+; Every core draws a ticket from one shared counter, waits for the others, then reads the total.
+; After one wave v254 is 8 on every core, whichever order they ran in.
+MOV        v1, 0x3F000          ; the counter
+MOV        v2, 1
+ATOMIC_ADD v3, v1, v2           ; v3 = this core's ticket
 BARRIER
-ADD        v254, v3, v2
+L1_LD4     v254, v1
 HALT

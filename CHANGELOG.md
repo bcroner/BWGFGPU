@@ -3,6 +3,9 @@
 ## Unreleased (after v1.6.0)
 
 ### Added
+- Shader cores can run compiled BWGSL: lane shuffles, RGBA8 pack and unpack, minimum and maximum, division, square root, log2, exp2, integer and bitwise operations, equality and branch-if-zero. `bwgslc --target=bwgfgpu` in BWGFGraphics 0.7 compiles to them, and `make bwgsl` checks the results against BWGFGraphics' reference VM.
+- `CMD_DISPATCH_COMPUTE` runs a program over an x × y × z grid; `ATOMIC_ADD` and `BARRIER`; push constants.
+- `synth/` scripts.
 - Curvature engine: Gaussian and mean curvature per vertex by half-edge walk. Mode 0 used to run the tessellator.
 - `make test`: 14 test groups against C++ reference models, with varied memory latency and write stalls.
 - Commands `SET_WINDOW`, `CLEAR`, `BIND_TARGET`; separate display base and size; vertical blank interrupt; display timing registers; asset loading through MMIO.
@@ -23,6 +26,8 @@
 - The demos passed while drawing an empty frame.
 
 ### Changed (check these if you have code of your own on top)
+- `CMD_DISPATCH_COMPUTE` is opcode `0C` and takes a grid. It briefly shared `09` with `SET_WINDOW` and took a wave count.
+- A wave started by a command sees pixel (0…7, 0) instead of wherever the rasterizer stopped.
 - `fb_wr_data` now carries the pixel in its own half of the word, selected by the new `fb_wr_strb`.
 - `CMD_IGDC_DECODE` copies raw words by default. Run-length decoding needs flags = 1.
 - `MODE_PAGE_FLIP` changes only what is displayed. Choose the render target with `CMD_BIND_TARGET`.

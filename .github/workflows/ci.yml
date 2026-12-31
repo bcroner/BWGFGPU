@@ -20,5 +20,13 @@ jobs:
         run: make asm
       - name: Check every unit against its reference model
         run: make test
+      - name: Check out the BWGSL compiler
+        uses: actions/checkout@v4
+        with:
+          repository: bcroner/BWGFGraphics
+          ref: e82f53ba535aaf0e605db466fc70194a8d0a9a01
+          path: BWGFGraphics
+      - name: Run compiled BWGSL on the GPU and compare with the reference VM
+        run: make bwgsl BWGFGRAPHICS=BWGFGraphics
       - name: Run the self-checking demos
         run: make demos

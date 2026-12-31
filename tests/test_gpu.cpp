@@ -1,103 +1,19 @@
 // Self-checking tests: every unit of the GPU against an independent C++ model.
 // Usage: Vbwgfgpu_top [substring]   runs the tests whose name contains the substring.
 #include <cmath>
+#include <fstream>
 #include <map>
 #include <random>
 #include <set>
-#include "../drivers/triados/bwgfgpu_drm.hpp"
-#include "../tb/sim_harness.hpp"
-#include "../tools/bwgsl_asm.hpp"
-
-using namespace bwgf::hw;
-using bwgf::gpu::BWGFGPUAdapter;
-using bwgf::sim::GpuSim;
-using Vertex = BWGFGPUAdapter::Vertex;
-namespace sram = bwgf::gpu::sram;
+#include <sstream>
+#include "rig.hpp"
 
 // The adapter header stands alone, so its constants are duplicated on purpose; they must agree.
 #define SAME(E, n) static_assert(uint32_t(bwgf::hw::E::n) == uint32_t(bwgf::gpu::E::n))
 SAME(MmioReg, RING_TAIL); SAME(MmioReg, FB_DIMS); SAME(MmioReg, PERF_RAYS); SAME(MmioReg, DDG_OUT_TRIS); SAME(MmioReg, SCAN_DIMS); SAME(MmioReg, FRAME_COUNT); SAME(MmioReg, MAX_TARGET_PX);
 SAME(CmdOpcode, CMD_FENCE); SAME(CmdOpcode, CMD_IGDC_DECODE); SAME(CmdOpcode, CMD_BIND_SHADER); SAME(CmdOpcode, CMD_BIND_MESH); SAME(CmdOpcode, CMD_DDG_DISPATCH); SAME(CmdOpcode, CMD_DRAW_RASTER);
-SAME(CmdOpcode, CMD_TRACE_RAYS); SAME(CmdOpcode, CMD_RUN_SHADER); SAME(CmdOpcode, CMD_SET_WINDOW); SAME(CmdOpcode, CMD_CLEAR); SAME(CmdOpcode, CMD_BIND_TARGET);
-SAME(IrOpcode, IR_FFMA); SAME(IrOpcode, IR_DOT3); SAME(IrOpcode, IR_DDG_MEAN_H); SAME(IrOpcode, IR_L1_ST4); SAME(IrOpcode, IR_REFL_BLEND); SAME(IrOpcode, IR_PBR_GGX); SAME(IrOpcode, IR_BR_NZ); SAME(IrOpcode, IR_HALT);
-
-static int g_checks = 0, g_fails = 0;
-static const char* g_test = "";
-static void check(bool ok, int line, const char* expr) { ++g_checks; if (!ok && ++g_fails <= 40) std::printf("  FAIL %s:%d  %s\n", g_test, line, expr); }
-template <class... A> static void check(bool ok, int line, const char* expr, const char* fmt, A... a) {
-    check(ok, line, expr);
-    if (!ok && g_fails <= 40) { std::printf("       "); if constexpr (sizeof...(a) == 0) std::printf("%s", fmt); else std::printf(fmt, a...); std::printf("\n"); }
-}
-#define CHECK(c, ...) check(bool(c), __LINE__, #c __VA_OPT__(,) __VA_ARGS__)
-
-// A GPU with a command list. Memory latency and write stalls default to something awkward.
-struct Rig {
-    static constexpr uint64_t RING = 0x1000'0000, DATA = 0x2000'0000, FB = 0x3000'0000;
-    static constexpr uint32_t RING_WORDS = 64;
-    GpuSim sim;
-    uint32_t w, h, tail{0}, fence{0};
-    uint64_t cursor{DATA};
-    std::vector<uint64_t> cmds;
-
-    explicit Rig(uint32_t width = 128, uint32_t height = 128, uint32_t latency = 7, uint32_t stall = 20) : sim(latency, stall), w(width), h(height) { reset(); }
-    void wr(MmioReg r, uint32_t v) { sim.mmio_write(uint32_t(r), v); }
-    uint32_t rd(MmioReg r) { return sim.mmio_read(uint32_t(r)); }
-    void reset() {
-        tail = fence = 0; cmds.clear();
-        wr(MmioReg::GPU_CTRL, 2); wr(MmioReg::RING_BASE_LO, uint32_t(RING)); wr(MmioReg::RING_SIZE, RING_WORDS);
-        wr(MmioReg::FB_BASE_LO, uint32_t(FB)); wr(MmioReg::FB_DIMS, h << 16 | w); wr(MmioReg::IRQ_STATUS, ~0u); wr(MmioReg::GPU_CTRL, 1);
-    }
-    void cmd(CmdOpcode op, uint16_t flags, uint32_t imm, std::vector<uint64_t> pay = {}) {
-        cmds.push_back(pack_cmd_header(op, uint8_t(pay.size()), flags, imm)); cmds.insert(cmds.end(), pay.begin(), pay.end());
-    }
-    uint64_t put(const void* p, size_t n) { const uint64_t a = cursor; sim.mem.write(a, p, n); cursor += (n + 63) & ~63ULL; return a; }
-    void load(const std::vector<uint64_t>& d, uint64_t word, uint16_t fmt = ASSET_RAW) {
-        cmd(CmdOpcode::CMD_IGDC_DECODE, fmt, 0, {put(d.data(), d.size() * 8), word * 8 << 32 | d.size() * 8});
-    }
-    void mesh(const std::vector<Vertex>& v, uint32_t word = 0, bool bvh = false) {
-        std::vector<Vertex> o = v;
-        if (bvh) { auto b = BWGFGPUAdapter::build_sah_bvh(v); o = b.ordered_verts; load(b.bvh_nodes, sram::BVH); } else load({0, 0}, sram::BVH);
-        std::vector<uint64_t> d;
-        for (auto& t : o) { d.push_back(uint64_t(t.z) << 32 | uint64_t(t.y) << 16 | t.x); d.push_back(uint64_t(t.abgr) << 32 | uint64_t(t.v) << 16 | t.u); }
-        load(d, word); cmd(CmdOpcode::CMD_BIND_MESH, 0, 0, {word, v.size() / 3});
-    }
-    void shader(const std::string& src, uint32_t slot = 0) {
-        auto c = bwgf::asm_ir::assemble_bwgsl(src); cmd(CmdOpcode::CMD_BIND_SHADER, 0, slot, {put(c.data(), c.size() * 8), c.size()});
-    }
-    void draw(uint64_t inst = 1, uint64_t pc = 0) { cmd(CmdOpcode::CMD_DRAW_RASTER, 0, 0, {pc << 32, inst}); }
-    void clear(uint32_t c = 0xFF000000, uint16_t mask = 7) { cmd(CmdOpcode::CMD_CLEAR, mask, c); }
-    void trace(uint32_t bounces, uint16_t flags = 0) { cmd(CmdOpcode::CMD_TRACE_RAYS, flags, 0, {uint64_t(h) << 16 | w, bounces}); }
-    bool go(uint32_t limit = 60'000'000, uint32_t poll = 16) {                 // feeds the ring as it drains
-        cmd(CmdOpcode::CMD_FENCE, 0, ++fence);
-        uint32_t spent = 0;
-        for (uint64_t word : cmds) {
-            while (tail - rd(MmioReg::RING_HEAD) >= RING_WORDS) { wr(MmioReg::RING_TAIL, tail); sim.run(16); if ((spent += 16) > limit) return false; }
-            sim.mem.write(RING + (tail++ & (RING_WORDS - 1)) * 8, &word, 8);
-        }
-        cmds.clear(); wr(MmioReg::RING_TAIL, tail);
-        while (rd(MmioReg::FENCE_VALUE) != fence) { sim.run(poll); if ((spent += poll) > limit) return false; }
-        cursor = DATA; return true;
-    }
-    std::vector<uint32_t> fb(uint64_t base = FB) { std::vector<uint32_t> v(size_t(w) * h); sim.mem.read(base, v.data(), v.size() * 4); return v; }
-    uint32_t errors() { const uint32_t e = rd(MmioReg::IRQ_STATUS) & IRQ_ERRORS; wr(MmioReg::IRQ_STATUS, ~0u); return e; }
-    // Reads scratchpad words by running a shader once per word
-    std::vector<uint64_t> peek(uint32_t word, uint32_t n) {
-        std::vector<uint64_t> out;
-        for (uint32_t i = 0; i < n; ++i) {
-            uint64_t v = 0;
-            for (int half = 0; half < 2; ++half) {   // the high half is lane 1, picked out by DOT3 with (0, 1, 0)
-                shader(std::string("MOV v1, ") + std::to_string(word + i) + "\nL1_LD4 v2, v1\nMOV v254, v2\n" +
-                       (half ? "MOV v6, 0x3FFF9\nL1_LD4 v7, v6\nDOT3 v254, v2, v7\n" : "") + "HALT\n", 900);
-                if (half) load({0x00010000'00000000ULL}, 0x3FFF9);
-                cmd(CmdOpcode::CMD_RUN_SHADER, 1, 900);
-                if (!go()) { CHECK(false, "peek timed out"); return out; }
-                v |= uint64_t(rd(MmioReg::SHADER_OUT_LO)) << (32 * half);
-            }
-            out.push_back(v);
-        }
-        return out;
-    }
-};
+SAME(CmdOpcode, CMD_TRACE_RAYS); SAME(CmdOpcode, CMD_RUN_SHADER); SAME(CmdOpcode, CMD_SET_WINDOW); SAME(CmdOpcode, CMD_CLEAR); SAME(CmdOpcode, CMD_BIND_TARGET); SAME(CmdOpcode, CMD_DISPATCH_COMPUTE);
+SAME(IrOpcode, IR_FFMA); SAME(IrOpcode, IR_DOT3); SAME(IrOpcode, IR_DDG_MEAN_H); SAME(IrOpcode, IR_L1_ST4); SAME(IrOpcode, IR_REFL_BLEND); SAME(IrOpcode, IR_PBR_GGX); SAME(IrOpcode, IR_BR_NZ); SAME(IrOpcode, IR_HALT); SAME(IrOpcode, IR_SHUF); SAME(IrOpcode, IR_DIV); SAME(IrOpcode, IR_SAR); SAME(IrOpcode, IR_EXP2); SAME(IrOpcode, IR_L1_ATOMIC_ADD); SAME(IrOpcode, IR_BARRIER); SAME(IrOpcode, IR_CMP_EQ); SAME(IrOpcode, IR_BR_Z);
 
 static uint32_t rgb_dist(uint32_t a, uint32_t b) { uint32_t m = 0; for (int c = 0; c < 3; ++c) m = std::max<uint32_t>(m, std::abs(int(a >> 8 * c & 255) - int(b >> 8 * c & 255))); return m; }
 
@@ -270,6 +186,71 @@ static void test_shader() {
     r.shader("top: JMP top"); r.cmd(CmdOpcode::CMD_RUN_SHADER, 1, 0); CHECK(r.go()); CHECK(r.errors() == IRQ_COMMAND_FAULT);
     CHECK(eval("MOV v254, 42\nHALT") == 42); CHECK(r.errors() == 0);
     std::string full; for (int i = 0; i < 1022; ++i) full += "NOP\n"; CHECK(eval(full + "MOV v254, 5\nHALT") == 5);     // exactly 1024 instructions
+}
+
+static void test_vector_ops() {
+    Rig r;
+    auto eval = [&](const std::string& src) { r.shader(src + "\nHALT"); r.cmd(CmdOpcode::CMD_RUN_SHADER, 1, 0); CHECK(r.go()); return int32_t(r.rd(MmioReg::SHADER_OUT_LO)); };
+    // v1 = (1, 2, 3, 4), v2 = (5, 6, 7, 8), as integers
+    const std::string setup = "MOV v9, 1\nMOV v8, 2\nSHUF v1, v9, v8, 0x8840\nMOV v9, 3\nMOV v8, 4\nSHUF v7, v9, v8, 0x8840\nSHUF v1, v1, v7, 0x5410\nMOV v9, 4\nFADD v2, v1, v9\n";
+    for (int lane = 0; lane < 4; ++lane) {
+        const std::string pick = "\nSHUF v254, v3, v3, " + std::to_string(lane);
+        auto at = [&](const std::string& op) { return eval(setup + op + pick); };
+        const int a = lane + 1, b = lane + 5;
+        CHECK(at("SHUF v3, v1, v2") == a); CHECK(at("SHUF v3, v1, v2, 0x7654") == b); CHECK(at("SHUF v3, v1, v2, 0x0123") == 4 - lane);
+        CHECK(at("SHUF v3, v1, v2, 0x8F81") == (lane == 0 ? 2 : lane == 3 ? 0 : 0));
+        CHECK(at("FMIN v3, v1, v2") == a); CHECK(at("FMAX v3, v1, v2") == b); CHECK(at("IMUL v3, v1, v2") == a * b);
+        CHECK(at("AND v3, v1, v2") == (a & b)); CHECK(at("OR v3, v1, v2") == (a | b)); CHECK(at("XOR v3, v1, v2") == (a ^ b));
+        CHECK(at("SHL v3, v2, v1") == b << a); CHECK(at("SHR v3, v2, zero, 1") == b >> 1); CHECK(at("SHL v3, v2, v1, 3") == b << (a + 3));
+        CHECK(at("IDIV v3, v2, v1") == b / a); CHECK(at("FDIV v3, v1, v2") == (a << 16) / b);
+        CHECK(at("SQRT v3, v2") == int(std::floor(std::sqrt(b / 65536.0) * 65536)));
+    }
+    CHECK(eval("MOV v1, -8\nSAR v254, v1, zero, 1") == -4); CHECK(uint32_t(eval("MOV v1, -8\nSHR v254, v1, zero, 1")) == 0x7FFFFFFC);
+    CHECK(eval("MOV v1, -7\nMOV v2, 2\nIDIV v254, v1, v2") == -3); CHECK(uint32_t(eval("MOV v1, -7\nMOV v2, 2\nUDIV v254, v1, v2")) == 0x7FFFFFFC);
+    CHECK(eval("MOV v1, -7.5\nMOV v2, 2.5\nFDIV v254, v1, v2") == -3 * 65536); CHECK(eval("MOV v1, 7.5\nFDIV v254, v1, zero") == 0);
+    CHECK(eval("MOV v1, 30000.0\nMOV v2, 0.25\nFDIV v254, v1, v2") == INT32_MAX); CHECK(eval("MOV v1, -30000.0\nMOV v2, 0.25\nFDIV v254, v1, v2") == INT32_MIN);
+    CHECK(eval("MOV v1, -4.0\nSQRT v254, v1") == 0); CHECK(eval("MOV v1, 2.0\nDOT2 v254, v1, v1") == 8 * 65536); CHECK(eval("MOV v1, 2.0\nDOT4 v254, v1, v1") == 16 * 65536);
+    CHECK(eval("MOV v1, 5\nMOV v2, 5\nCMP_EQ v254, v1, v2") == -1); CHECK(eval("MOV v1, 5\nCMP_EQ v254, v1, zero") == 0);
+    CHECK(eval("MOV v254, 1\nBR_Z over, zero\nMOV v254, 2\nover: MOV v1, 1\nBR_Z out, v1\nFADD v254, v254, v1\nout: NOP") == 2);
+    for (double x : {-100.0, 0.0, 0.25, 1 / 255.0, 0.5, 0.7, 254.6 / 255, 1.0, 2.0, 30000.0})
+        CHECK((eval("MOV v1, " + std::to_string(x) + "\nPACK v254, v1") & 255) == int(std::floor(std::clamp(std::round(x * 65536) / 65536, 0.0, 1.0) * 255 + 0.5)), "%f", x);
+    for (int c : {0, 1, 127, 128, 200, 255}) { const int got = eval("MOV v1, " + std::to_string(c << 8) + "\nUNPACK v1, v1\nSHUF v254, v1, v1, 1"); CHECK(std::abs(got - c * 65536.0 / 255) < 1.0, "%d -> %d", c, got); }
+    for (double x : {0.001, 0.1, 0.5, 1.0, 1.5, 2.0, 3.7, 1000.0, 32000.0}) {
+        const double q = std::round(x * 65536) / 65536; CHECK(std::fabs(eval("MOV v1, " + std::to_string(x) + "\nLOG2 v254, v1") / 65536.0 - std::log2(q)) < 3e-5, "log2 %f", x);
+    }
+    CHECK(eval("LOG2 v254, zero") == INT32_MIN);
+    for (double x : {-20.0, -5.3, -1.0, -0.01, 0.0, 0.3, 0.999, 1.0, 7.25, 14.9}) {
+        const double q = std::round(x * 65536) / 65536, want = std::exp2(q); CHECK(std::fabs(eval("MOV v1, " + std::to_string(x) + "\nEXP2 v254, v1") / 65536.0 - want) < 1.2e-5 + want * 2e-7, "exp2 %f", x);
+    }
+    CHECK(eval("MOV v1, 15.0\nEXP2 v254, v1") == INT32_MAX); CHECK(r.errors() == 0);
+}
+
+static void test_compute() {
+    Rig r;
+    auto word = [&](uint32_t a) { return r.peek(a, 1)[0]; };
+    auto file = [](const std::string& name) { std::ifstream f("shaders/" + name); std::ostringstream s; s << f.rdbuf(); return s.str(); };
+    // Atomic adds from every invocation, with grids that do not divide by eight
+    for (auto g : std::vector<std::array<uint64_t, 3>>{{1, 1, 1}, {8, 1, 1}, {13, 3, 2}, {64, 1, 1}, {3, 5, 1}, {0, 4, 4}}) {
+        r.load({7ULL << 32}, 0x30000); r.shader(file("compute_reduce.bwgsl"));
+        r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {g[2] << 32 | g[1] << 16 | g[0]}); CHECK(r.go());
+        CHECK(word(0x30000) == (7ULL << 32 | g[0] * g[1] * g[2]), "%d x %d x %d gave %d", int(g[0]), int(g[1]), int(g[2]), int(uint32_t(word(0x30000))));
+    }
+    // Each invocation sees its own position exactly once: word x + 16 y + 64 z holds {z, y, x} + 1
+    std::vector<uint64_t> blank(256, 0); r.load(blank, 0x31000);
+    r.shader("SHUF v1, v250, v250, 0x8881\nSHUF v2, v250, v250, 0x8882\nSHL v1, v1, zero, 4\nSHL v2, v2, zero, 6\nFADD v3, v250, v1\nFADD v3, v3, v2\nFADD v4, v3, zero\nMOV v5, 1\nATOMIC_ADD v6, v4, v5, 0x31000\nHALT");
+    r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {3ULL << 32 | 4ULL << 16 | 11}); CHECK(r.go());
+    { auto got = r.peek(0x31000, 192); int bad = 0; for (uint32_t i = 0; i < 192; ++i) bad += got[i] != ((i & 15) < 11 ? 1u : 0u); CHECK(bad == 0, "%d words", bad); }
+    // The barrier: every core reads the full count, although they reach the counter one after another
+    r.load({0}, 0x3F000); r.shader(file("compute_atomic_hist.bwgsl") ); r.cmd(CmdOpcode::CMD_RUN_SHADER, 1, 0); CHECK(r.go()); CHECK(r.rd(MmioReg::SHADER_OUT_LO) == 8);
+    r.load({0}, 0x3F000); r.shader("MOV v1, 0x3F000\nMOV v2, 1\nMOV v7, 40\nIMUL v7, v7, v250\nFADD v7, v7, v2\nspin: FSUB v7, v7, v2\nBR_NZ spin, v7\nATOMIC_ADD v3, v1, v2\nBARRIER\nL1_LD4 v4, v1\nL1_ST4 v250, v4, 0x31100\nHALT");
+    r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {1ULL << 32 | 1ULL << 16 | 6}); CHECK(r.go());
+    for (uint32_t i = 0; i < 6; ++i) CHECK(uint32_t(word(0x31100 + i)) == 6, "invocation %u", i);
+    // A core that stops early does not hold the others at the barrier
+    r.shader("BR_NZ stay, v250\nHALT\nstay: BARRIER\nMOV v254, 1\nHALT"); r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {1ULL << 32 | 1ULL << 16 | 8}); CHECK(r.go()); CHECK(r.errors() == 0);
+    // A fault ends the dispatch, is reported once, and leaves no trace on a later, narrower one
+    const uint64_t junk[] = {0xEEULL << 56}; r.cmd(CmdOpcode::CMD_BIND_SHADER, 0, 0, {r.put(junk, 8), 1}); r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {1ULL << 32 | 1ULL << 16 | 8}); CHECK(r.go()); CHECK(r.errors() == IRQ_COMMAND_FAULT);
+    r.shader("MOV v254, 5\nHALT"); r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0, {1ULL << 32 | 1ULL << 16 | 2}); CHECK(r.go()); CHECK(r.errors() == 0);
+    r.cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 0, 0); CHECK(r.go()); CHECK(r.errors() == IRQ_COMMAND_FAULT);     // no grid given
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -554,7 +535,7 @@ static void test_drm() {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     const std::string filter = argc > 1 ? argv[1] : "";
-    const std::pair<const char*, void (*)()> tests[] = {{"assembler", test_assembler}, {"assets", test_assets}, {"commands", test_commands}, {"curvature", test_curvature}, {"tessellation", test_tessellation}, {"shader", test_shader},
+    const std::pair<const char*, void (*)()> tests[] = {{"assembler", test_assembler}, {"assets", test_assets}, {"commands", test_commands}, {"curvature", test_curvature}, {"tessellation", test_tessellation}, {"shader", test_shader}, {"vector", test_vector_ops}, {"compute", test_compute},
         {"raster", test_raster}, {"texture", test_texture}, {"raytrace", test_raytrace}, {"windows", test_windows}, {"display", test_display}, {"audio", test_audio}, {"adapter", test_adapter}, {"drm", test_drm}};
     int ran = 0;
     for (auto& [name, fn] : tests) {

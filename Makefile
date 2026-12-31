@@ -7,8 +7,8 @@ LINT      := -Wall -Wno-UNUSED
 # Warnings are fatal in `make lint` only, so a newer Verilator cannot break the simulations
 VFLAGS    := --cc --exe --build -j $(JOBS) -O3 -Wno-fatal -Wno-lint -Wno-style -CFLAGS "-std=c++20 -O2" --top-module bwgfgpu_top
 
-.PHONY: all test lint lint_shader asm sim omnibus backend_demo triados_drm demos clean
-all: lint asm test demos
+.PHONY: all test lint lint_shader asm sim omnibus backend_demo triados_drm demos bwgsl synth clean
+all: lint asm test bwgsl demos
 
 # $(1) = program name, $(2) = C++ source
 define SIM_PROGRAM
@@ -31,11 +31,22 @@ sim omnibus backend_demo triados_drm: %: obj_dir/%/Vbwgfgpu_top
 
 demos: sim omnibus backend_demo triados_drm
 
+# Compiles BWGSL with BWGFGraphics' compiler, runs it on the simulated GPU and on BWGFGraphics' reference VM, and compares.
+# Needs a BWGFGraphics checkout (0.7 or later): `make bwgsl BWGFGRAPHICS=path`. The default looks next to this repository.
+BWGFGRAPHICS ?= $(firstword $(wildcard BWGFGraphics ../BWGFGraphics ../bwgfgraphics))
+BWGSL_SRCS    = $(abspath $(addprefix $(BWGFGRAPHICS)/src/,bwgf_ir.cpp bwgsl_compiler.cpp bwgf_shader_vm.cpp bwgf_gpu_codegen.cpp))
+obj_dir/bwgsl/Vbwgfgpu_top: $(RTL_SRCS) $(CXX_HDRS) tests/test_bwgsl.cpp $(wildcard $(BWGFGRAPHICS)/src/*.cpp $(BWGFGRAPHICS)/include/bwgf/*.hpp)
+	@test -f "$(BWGFGRAPHICS)/src/bwgf_gpu_codegen.cpp" || { echo "BWGFGraphics 0.7+ not found: git clone https://github.com/bcroner/BWGFGraphics ../BWGFGraphics"; exit 1; }
+	mkdir -p obj_dir/bwgsl
+	$(VERILATOR) $(VFLAGS) -CFLAGS "-I$(abspath $(BWGFGRAPHICS))/include -DBWGSL_SHADER_DIR='\"$(abspath $(BWGFGRAPHICS))/shaders\"'" -Mdir obj_dir/bwgsl $(abspath $(RTL_SRCS) tests/test_bwgsl.cpp) $(BWGSL_SRCS)
+bwgsl: obj_dir/bwgsl/Vbwgfgpu_top
+	./$< $(T)
+
 lint:
 	$(VERILATOR) --lint-only $(LINT) --top-module bwgfgpu_top $(RTL_SRCS)
 
 lint_shader:
-	$(VERILATOR) --lint-only $(LINT) --top-module bwgf_wavefront_sched rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv
+	$(VERILATOR) --lint-only $(LINT) --top-module bwgf_wavefront_sched $(sort $(wildcard rtl/shader/*.sv rtl/math/*.sv))
 
 obj_dir/bwgsl_asm: tools/bwgsl_asm.cpp $(CXX_HDRS)
 	mkdir -p obj_dir
@@ -43,6 +54,11 @@ obj_dir/bwgsl_asm: tools/bwgsl_asm.cpp $(CXX_HDRS)
 
 asm: obj_dir/bwgsl_asm
 	for s in shaders/*.bwgsl; do ./obj_dir/bwgsl_asm $$s obj_dir/$$(basename $$s .bwgsl).bwgir || exit 1; done
+
+# Generic-cell synthesis estimate; needs yosys
+synth:
+	mkdir -p obj_dir
+	yosys -q -s synth/synth_yosys.ys
 
 clean:
 	rm -rf obj_dir *.ppm

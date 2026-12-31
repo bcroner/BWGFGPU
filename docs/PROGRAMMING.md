@@ -50,6 +50,7 @@ Header: `{opcode[63:56], payload words[55:48], flags[47:32], imm[31:0]}`, then t
 | `09` | SET_WINDOW | p0 = `{h, w, y, x}`; `h = w = 0` = whole target |
 | `0A` | CLEAR | imm = ABGR colour; flags [0] depth, [1] colour, [2] shadow and reflection buffers |
 | `0B` | BIND_TARGET | p0 = address; p1 = `{height, width}` |
+| `0C` | DISPATCH_COMPUTE | imm = entry; p0 = `{z[47:32], y[31:16], x[15:0]}`, the grid. Runs the program once per point, eight at a time along x. |
 
 **Asset formats.** 0 = raw words. 1 = run length: a word `{0x01, count[15:0], value[39:0]}` is a run, any other word is a literal. 2 = a BriansDB IGDC v2 archive whose *stored* flag is set. An IGDC archive with a coded payload raises IRQ bit 1: decompress it with `igdc::decompress` first.
 
@@ -69,6 +70,8 @@ Header: `{opcode[63:56], payload words[55:48], flags[47:32], imm[31:0]}`, then t
 | `18000`–`1BFFF` | Reflection buffer |
 | `1C000`–`1FFFF` | Shadow mask, 0–4 per pixel |
 | `20000`–`23FFF` | Depth, 16 bits per pixel, smaller is nearer |
+| `24000`–`240FF` | Push constants of compiled BWGSL, one per word |
+| `24100`–`31FFF` | Free: buffers for compute |
 | `32000`–`33FFF` | Curvature vertex table (adapter default) |
 | `34000`–`3FFFF` | Half-edge table (adapter default) |
 
@@ -91,17 +94,31 @@ Eight cores, each with 256 registers of four Q16.16 lanes and a shared 1,024-ins
 | `01` | `MOV d, a` / `MOV d, imm` | copy, or imm in all lanes |
 | `02` `03` `04` | `FADD` / `FSUB` / `FMUL d, a, b` | per lane |
 | `05` | `FFMA d, a, b, c` | a × b + c |
-| `08` | `DOT3 d, a, b` | dot product of the first three lanes |
+| `08` | `DOT3 d, a, b` (also `DOT2`, `DOT4`) | dot product of the first three, two or four lanes, in lane 0 |
+| `09` | `SHUF d, a, b, imm` | build a vector from any lanes: hex digit *n* of imm (lowest first) picks lane *n*. 0–3 = a, 4–7 = b, 8 = zero |
+| `0A` `0B` | `PACK d, a` / `UNPACK d, a` | four lanes 0…1 to one RGBA8 word, rounded and clamped, and back |
+| `0C` `0D` | `FMIN` / `FMAX d, a, b` | per lane, signed |
+| `0E` | `FDIV` / `IDIV` / `UDIV d, a, b` | Q16.16 (saturating), signed or unsigned integer; x / 0 = 0 |
+| `0F` `17` `18` | `SQRT` / `LOG2` / `EXP2 d, a` | Q16.16. SQRT of a negative is 0, LOG2 of 0 or less is −32768, EXP2 saturates |
+| `10` | `IMUL d, a, b` | low 32 bits, per lane |
+| `11` `12` `13` | `AND` / `OR` / `XOR d, a, b` | |
+| `14` `15` `16` | `SHL` / `SHR` / `SAR d, a, b, imm` | shift by lane of b + imm, modulo 32. For a constant shift, b = `zero` |
 | `24` `25` | `DDG_GAUSS_K` / `DDG_MEAN_H d, a` | curvature of vertex number a |
 | `40` | `L1_LD4 d, a, imm` | 64-bit word at SRAM address a + imm |
 | `41` | `L1_ST4 a, b, imm` | store the low 64 bits of b at a + imm |
 | `43` | `TEX_SAMPLE d, a, imm` | bilinear texel, a = `{mip, v, u}` |
 | `44` | `REFL_BLEND d, a, b, imm` | 75% colour a + 25% reflection buffer at pixel b |
 | `45` | `PBR_GGX d, a, b, imm` | colour a + highlight at pixel b, roughness imm |
-| `50` | `CMP_LT d, a, b` | signed a < b on lane 0 |
+| `46` | `ATOMIC_ADD d, a, b, imm` | adds b to the low half of the word at a + imm; d = the value before. No other core can get in between |
+| `50` `56` | `CMP_LT` / `CMP_EQ d, a, b` | on lane 0, signed; all ones if true, else 0 |
 | `51` | `SEL d, a, b, c` | c ≠ 0 ? a : b |
-| `52` `53` | `JMP label` / `BR_NZ label, a` | |
+| `52` `53` `57` | `JMP label` / `BR_NZ label, a` / `BR_Z label, a` | |
+| `54` | `BARRIER` | wait until every core of the wave is here or has stopped |
 | `55` | `EMIT` | publish `v254` and carry on |
 | `5F` | `HALT` | publish `v254` and stop |
 
-On entry `v250` holds the pixel, `v251` the texture coordinate and `v252` the vertex colour. The pixel colour is read from `v254` (`FragColor`). `v255` (`zero`) reads 0. In assembly, a number with a decimal point or an `f` suffix is Q16.16; other numbers are plain integers.
+Opcodes `0E`, `0F`, `17` and `18` work through the lanes one by one, 17 to 50 clocks each; bits 5:4 of the instruction limit them to the first one, two or three lanes (0 = all four). FADD, FSUB, FMIN, FMAX and CMP_* work on integers too.
+
+Programs can be written in assembly, or in BWGSL and compiled with BWGFGraphics' `bwgslc --target=bwgfgpu`; its `BWGSL_SPEC.md`, section 11, has the conventions. `make bwgsl` tests that path.
+
+In a compute dispatch `v250` holds the invocation's `{0, z, y, x}` as integers. Otherwise, on entry `v250` holds the pixel, `v251` the texture coordinate and `v252` the vertex colour. The pixel colour is read from `v254` (`FragColor`). `v255` (`zero`) reads 0. In assembly, a number with a decimal point or an `f` suffix is Q16.16; other numbers are plain integers.
