@@ -38,14 +38,15 @@ enum class MmioReg : uint32_t {
 enum class CmdOpcode : uint8_t {
     CMD_NOP          = 0x00, CMD_FENCE        = 0x01, CMD_IGDC_DECODE  = 0x02,
     CMD_BIND_SHADER  = 0x03, CMD_BIND_MESH    = 0x04, CMD_DDG_DISPATCH = 0x05,
-    CMD_DRAW_RASTER  = 0x06, CMD_TRACE_RAYS   = 0x07, CMD_RUN_SHADER   = 0x08
+    CMD_DRAW_RASTER  = 0x06, CMD_TRACE_RAYS   = 0x07, CMD_RUN_SHADER   = 0x08, CMD_DISPATCH_COMPUTE = 0x09,
+    CMD_DISPATCH_COMPUTE = 0x09
 };
 
 enum class IrOpcode : uint8_t {
     IR_NOP         = 0x00, IR_MOV         = 0x01, IR_FADD        = 0x02,
     IR_FSUB        = 0x03, IR_FMUL        = 0x04, IR_FFMA        = 0x05,
     IR_DOT3        = 0x08, IR_DDG_GAUSS_K = 0x24, IR_DDG_MEAN_H  = 0x25,
-    IR_L1_LD4      = 0x40, IR_L1_ST4      = 0x41, IR_TEX_SAMPLE  = 0x43, IR_REFL_BLEND = 0x44, IR_PBR_GGX = 0x45, IR_CMP_LT      = 0x50,
+    IR_L1_LD4      = 0x40, IR_L1_ST4      = 0x41, IR_TEX_SAMPLE  = 0x43, IR_REFL_BLEND = 0x44, IR_PBR_GGX = 0x45, IR_L1_ATOMIC_ADD = 0x46, IR_L1_ATOMIC_ADD = 0x46, IR_CMP_LT      = 0x50,
     IR_SEL         = 0x51, IR_JMP         = 0x52, IR_BR_NZ       = 0x53,
     IR_EMIT        = 0x55, IR_HALT        = 0x5F
 };
@@ -138,9 +139,17 @@ inline std::vector<uint64_t> assemble_bwgsl(const std::string& source) {
         else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
         else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
         else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
+        else if (op == "ATOM_ADD")   code.push_back(encode_ir(IrOpcode::IR_L1_ATOMIC_ADD, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0));
+        else if (op == "BARRIER")    code.push_back(encode_ir(IrOpcode::IR_BARRIER, 255, 0, 0, 0));
+        else if (op == "ATOMIC_ADD") code.push_back(encode_ir(IrOpcode::IR_L1_ATOMIC_ADD, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0));
+        else if (op == "BARRIER")    code.push_back(encode_ir(IrOpcode::IR_BARRIER, 0, 0, 0, 0));
         else if (op == "TEX_SAMPLE") code.push_back(encode_ir(IrOpcode::IR_TEX_SAMPLE, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), 0, t.size() > 3 ? detail::parse_imm32(t[3]) : 0));
         else if (op == "REFL_BLEND") code.push_back(encode_ir(IrOpcode::IR_REFL_BLEND, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0x18000));
         else if (op == "PBR_GGX")    code.push_back(encode_ir(IrOpcode::IR_PBR_GGX, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 48));
+        else if (op == "ATOM_ADD")   code.push_back(encode_ir(IrOpcode::IR_L1_ATOMIC_ADD, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0));
+        else if (op == "BARRIER")    code.push_back(encode_ir(IrOpcode::IR_BARRIER, 255, 0, 0, 0));
+        else if (op == "ATOMIC_ADD") code.push_back(encode_ir(IrOpcode::IR_L1_ATOMIC_ADD, detail::parse_reg(t.at(1)), detail::parse_reg(t.at(2)), detail::parse_reg(t.at(3)), t.size() > 4 ? detail::parse_imm32(t[4]) : 0));
+        else if (op == "BARRIER")    code.push_back(encode_ir(IrOpcode::IR_BARRIER, 0, 0, 0, 0));
         else if (op == "HALT")        code.push_back(encode_ir(IrOpcode::IR_HALT, 0, 0, 0, 0));
         else if (op == "EMIT")        code.push_back(encode_ir(IrOpcode::IR_EMIT, 0, 0, 0, 0));
         else if (op == "MOV") {
@@ -373,6 +382,16 @@ static SahBvhBuildResult build_sah_bvh(const std::vector<Vertex>& verts, uint32_
         }
         enqueue_igdc_asset(words, 0x40000); // L1 SRAM word 0x08000 = Instance Descriptor Table
         enqueue_raster_draw(verts, static_cast<uint32_t>(instances.size()));
+    }
+    void enqueue_compute_dispatch(uint32_t entry_pc, uint32_t wavefront_cores = 8, uint32_t groups_x = 1) {
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 2, static_cast<uint16_t>(groups_x), entry_pc));
+        cmd_.push_back(wavefront_cores);
+        cmd_.push_back(groups_x);
+    }
+    void enqueue_compute_dispatch(uint32_t wave_count = 8, uint16_t entry_pc = 0) {
+        cmd_.push_back(pack_cmd(CmdOpcode::CMD_DISPATCH_COMPUTE, 2, 0, entry_pc & 0x3FF));
+        cmd_.push_back(wave_count);
+        cmd_.push_back(0);
     }
     void enqueue_raster_draw(uint32_t verts, uint32_t inst=1) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_DRAW_RASTER, 2, 0, 0)); cmd_.push_back(verts); cmd_.push_back(inst); }
     void enqueue_raytrace_pass(uint32_t bounces=2) { cmd_.push_back(pack_cmd(CmdOpcode::CMD_TRACE_RAYS, 2, 0, 0)); cmd_.push_back((uint64_t(h_)<<16)|w_); cmd_.push_back(bounces); }

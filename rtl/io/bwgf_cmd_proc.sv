@@ -84,11 +84,12 @@ module bwgf_cmd_proc (
                     8'h06: begin rast_vert_count <= cmd_pay0[31:0]; rast_inst_count <= cmd_pay1[31:0]; rast_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h07: begin rt_width <= cmd_pay0[15:0]; rt_height <= cmd_pay0[31:16]; rt_max_bounces <= cmd_pay1[31:0]; rt_start <= 1; state <= ST_WAIT_UNIT; end
                     8'h08: begin wave_entry_pc <= cmd_imm32[9:0]; wave_count <= cmd_flags[3:0]; wave_start <= 1; state <= ST_WAIT_UNIT; end
+                    8'h09: begin wave_entry_pc <= cmd_imm32[9:0]; wave_count <= (cmd_pay0[3:0] == 4'd0) ? 4'd8 : cmd_pay0[3:0]; wave_start <= 1; state <= ST_WAIT_UNIT; end
                     default: begin irq_status[2] <= 1; state <= ST_IDLE; end
                 endcase
                 ST_LOAD_SHD_REQ: if (shd_words_rem == 0) state <= ST_IDLE; else begin dma_rd_req <= 1; dma_rd_addr <= shd_dma_addr; state <= ST_LOAD_SHD_WAIT; end
                 ST_LOAD_SHD_WAIT: if (dma_rd_valid) begin icache_we <= 1; icache_waddr <= shd_icache_ptr; icache_wdata <= dma_rd_data; shd_icache_ptr <= shd_icache_ptr + 1; shd_dma_addr <= shd_dma_addr + 8; shd_words_rem <= shd_words_rem - 1; state <= ST_LOAD_SHD_REQ; end
-                ST_WAIT_UNIT: if ((cmd_op==8'h02&&(igdc_done||igdc_err))||(cmd_op==8'h05&&ddg_done)||(cmd_op==8'h06&&rast_done)||(cmd_op==8'h07&&rt_done)||(cmd_op==8'h08&&wave_done)) state <= ST_IDLE;
+                ST_WAIT_UNIT: if ((cmd_op==8'h02&&(igdc_done||igdc_err))||(cmd_op==8'h05&&ddg_done)||(cmd_op==8'h06&&rast_done)||(cmd_op==8'h07&&rt_done)||((cmd_op==8'h08||cmd_op==8'h09)&&wave_done)) state <= ST_IDLE;
                 default: state <= ST_IDLE;
             endcase
         end

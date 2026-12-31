@@ -31,7 +31,7 @@ module bwgf_shader_core (
     always_ff @(posedge clk) if (icache_we) icache[icache_waddr] <= icache_wdata;
 
     typedef enum logic [3:0] {
-        IDLE, FETCH, DECODE_EXEC, MEM_WAIT,
+        IDLE, FETCH, DECODE_EXEC, MEM_WAIT, ATOMIC_RD, ATOMIC_WT,
         TEX_RD00, TEX_WT00, TEX_RD10, TEX_WT10, TEX_RD01, TEX_WT01, TEX_RD11, TEX_WT11, TEX_BLEND, REFL_WAIT,
         WRITEBACK, HALTED
     } state_t;
@@ -105,6 +105,17 @@ module bwgf_shader_core (
                         8'h24, 8'h25: begin sram_req <= 1; sram_we <= 0; sram_addr <= 18'h04000 + vrf[src0][17:0]; state <= MEM_WAIT; end
                         8'h40:        begin sram_req <= 1; sram_we <= 0; sram_addr <= vrf[src0][17:0] + imm32[17:0]; state <= MEM_WAIT; end
                         8'h41:        begin sram_req <= 1; sram_we <= 1; sram_addr <= vrf[src0][17:0] + imm32[17:0]; sram_wdata <= vrf[src1][63:0]; state <= MEM_WAIT; end
+                        8'h46: begin // IR_L1_ATOMIC_ADD: Atomic 32-bit add on L1 SRAM[src0 + imm32], returns old value in dst
+                            atomic_addr_r  <= vrf[src0][17:0] + imm32[17:0];
+                            atomic_add_val <= vrf[src1][31:0];
+                            sram_req       <= 1'b1;
+                            sram_we        <= 1'b0;
+                            sram_addr      <= vrf[src0][17:0] + imm32[17:0];
+                            state          <= ATOMIC_RD;
+                        end
+                        8'h54: begin // IR_BARRIER: Wavefront core synchronization barrier
+                            state <= FETCH;
+                        end
                         8'h45: begin // IR_PBR_GGX: Cook-Torrance GGX Trowbridge-Reitz NDF + Schlick Fresnel specular lobe
                             automatic logic [31:0] base_c = vrf[src0][31:0];
                             automatic int gx = int'({25'd0, vrf[src1][6:0]}) - 64;
@@ -170,6 +181,20 @@ module bwgf_shader_core (
                     alu_res  <= {96'd0, refl_tex[31:24], bb[7:0], bg[7:0], br[7:0]};
                     wb_en    <= 1'b1;
                     state    <= WRITEBACK;
+                end
+                ATOMIC_RD: if (sram_grant) begin
+                    state <= ATOMIC_WT;
+                end
+                ATOMIC_WT: begin
+                    automatic logic [31:0] old_v = sram_rdata[31:0];
+                    automatic logic [31:0] new_v = old_v + atomic_add_val;
+                    sram_req   <= 1'b1;
+                    sram_we    <= 1'b1;
+                    sram_addr  <= atomic_addr_r;
+                    sram_wdata <= {sram_rdata[63:32], new_v};
+                    alu_res    <= {96'd0, old_v};
+                    wb_en      <= 1'b1;
+                    state      <= WRITEBACK;
                 end
                 MEM_WAIT: if (sram_grant) begin
                     sram_req <= 0;

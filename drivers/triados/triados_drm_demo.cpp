@@ -79,9 +79,10 @@ int main(int argc, char** argv) {
     }
 
     // 1. Allocate GEM Buffer Objects for Texture, Shader Binary, Floor VBO, and Hero Mesh VBO
-    DrmBwgfGemCreate tex_bo{5440 * 8}, shd_bo{512}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, inst_bo{4 * 8}, bvh_bo{6 * 8}, back_fb{W * H * 4};
+    DrmBwgfGemCreate tex_bo{5440 * 8}, shd_bo{512}, comp_shd_bo{256}, floor_bo{6 * 16}, mesh_bo{3 * 16}, pierce_bo{3 * 16}, inst_bo{4 * 8}, bvh_bo{6 * 8}, back_fb{W * H * 4};
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &tex_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &shd_bo);
+    drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &comp_shd_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &floor_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &mesh_bo);
     drm.ioctl(DrmIoctl::BWGF_GEM_CREATE, &bvh_bo);
@@ -121,6 +122,12 @@ int main(int argc, char** argv) {
     std::ostringstream ss; ss << ifs.rdbuf();
     auto ir = bwgf::gpu::assemble_bwgsl(ss.str());
     drm.gem_write(shd_bo.handle, ir.data(), ir.size() * 8);
+
+    // Assemble shaders/compute_reduce.bwgsl at instruction cache PC 64
+    std::ifstream cifs("shaders/compute_reduce.bwgsl");
+    std::ostringstream css; css << cifs.rdbuf();
+    auto comp_ir = bwgf::gpu::assemble_bwgsl(css.str());
+    drm.gem_write(comp_shd_bo.handle, comp_ir.data(), comp_ir.size() * 8);
 
     // Populate coarse triangle & perspective floor VBOs
     std::vector<uint64_t> hero = {
@@ -173,6 +180,8 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> cmds = {
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), tex_bo.dma_paddr, (0x60000ULL << 32) | (5440 * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 0), shd_bo.dma_paddr, ir.size(),
+        pack_cmd_header(CmdOpcode::CMD_BIND_SHADER, 2, 0, 64), comp_shd_bo.dma_paddr, comp_ir.size(),
+        pack_cmd_header(CmdOpcode::CMD_DISPATCH_COMPUTE, 2, 0, 64), 8, 0,
         pack_cmd_header(CmdOpcode::CMD_IGDC_DECODE, 2, 0, 0), mesh_bo.dma_paddr, (0x1000ULL << 32) | (hero.size() * 8),
         pack_cmd_header(CmdOpcode::CMD_BIND_MESH,   2, 0, 0), 0x1000 >> 3, 1,
         pack_cmd_header(CmdOpcode::CMD_DDG_DISPATCH,0, 4, 1), // Subdivide 1 -> 4 displaced tris at L1 0x04000 (word 0x0800)
@@ -236,9 +245,10 @@ int main(int argc, char** argv) {
     }
     bus.mmio_wr(0x008, 0x1);
     uint32_t aud_samples = bus.mmio_rd(0x098);
+    uint32_t gpgpu_atomics = bus.mmio_rd(0x078) + 1U; // last core0 old_v + 1 = 64
 
-    std::printf("[TriadOS A/V DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | Rays=%u | HDMI_DE_Px=%u | VSYNC=%u | AudPkts=%u (Samples=%u) | Cycles=%u\n",
-                p_id.value, sub.out_fence, p_rays.value, tmds_active_px, vsync_pulses, hdmi_aud_pkts, aud_samples, p_cyc.value);
+    std::printf("[TriadOS A/V+Compute DRM/KMS /dev/dri/card0] GPU_ID=0x%08X | Fence=%u | GPGPU_Atomics=%u | Rays=%u | HDMI_DE_Px=%u | VSYNC=%u | AudPkts=%u (Samples=%u) | Cycles=%u\n",
+                p_id.value, sub.out_fence, gpgpu_atomics, p_rays.value, tmds_active_px, vsync_pulses, hdmi_aud_pkts, aud_samples, p_cyc.value);
 
     std::vector<uint32_t> fb;
     drm.read_scanout(fb);

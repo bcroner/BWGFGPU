@@ -15,7 +15,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y verilator build-essential
       - name: Lint Shader Core & Wavefront Scheduler
         run: make lint_shader
-      - name: Assemble .bwgsl Curvature Shader
+      - name: Assemble .bwgsl Shaders
         run: make asm
       - name: Run Top-Level RTL Testbench (make sim)
         run: make sim && test -s bwgfgpu_out.ppm
@@ -23,5 +23,5 @@ jobs:
         run: make omnibus
       - name: Run BWGFGraphics Backend Demo (make backend_demo)
         run: make backend_demo && test -s engine_bwgfgpu_frame.ppm
-      - name: Run TriadOS DRM/KMS Ring-Buffer Demo (make triados_drm)
+      - name: Run TriadOS A/V + GPGPU Compute DRM/KMS Demo (make triados_drm)
         run: make triados_drm && test -s triados_drm_frame.ppm

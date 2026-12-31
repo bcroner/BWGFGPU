@@ -38,3 +38,6 @@ triados_drm:
 	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
 		--top-module bwgfgpu_top $(RTL_SRCS) drivers/triados/triados_drm_demo.cpp
 	./obj_dir/Vbwgfgpu_top
+
+synth:
+	mkdir -p obj_dir && yosys -s synth/synth_yosys.ys
