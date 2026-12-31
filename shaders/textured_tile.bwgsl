@@ -1,7 +1,7 @@
-; BWGFGPU Textured + Glossy 2-Bounce RT Reflection + Cook-Torrance PBR GGX Shader (v1.1.0)
-;   v250 = {96'd0, py[15:0], px[15:0]}
-;   v251 = {64'd0, v_q16[31:0], u_q16[31:0]}
-;   v254 = PBR GGX Microfacet Specular + 75% Perspective Texture + 25% 2-Bounce RT Reflection
+; BWGFGPU textured floor: bilinear mipmapped texture + ray-traced reflection + specular highlight
+;   v250 = {target y, target x, window y, window x}, 16 bits each
+;   v251 = {mip level, v, u}, from the rasterizer
+;   v254 = highlight over 75% texture + 25% reflection
 
 TEX_SAMPLE v1, v251, 0x0000
 REFL_BLEND v2, v1, v250, 0x18000

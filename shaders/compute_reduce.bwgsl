@@ -1,8 +1,7 @@
-; BWGFGPU GPGPU Compute Shader (v1.7.0)
-; 8 SIMD cores x 8 waves = 64 atomic read-modify-write accumulations
-; into L1 Shared Compute Scratchpad at word 0x30000 (byte 0x180000).
-MOV      v1, 0, 1, 0x00030000
-MOV      v2, 0, 1, 1
-ATOM_ADD v254, v1, v2, 0
+; Adds 1 to the scratchpad word 0x30000 from every invocation. Dispatching 64 leaves 64 there;
+; v254 is the value this invocation found.
+MOV      v1, 0x30000
+MOV      v2, 1
+ATOM_ADD v254, v1, v2
 BARRIER
 HALT

@@ -1,40 +1,63 @@
 # BWGFGPU (`bcroner/BWGFGPU`)
 
-**BWGFGPU** is an open-source SystemVerilog hardware graphics accelerator designed natively around **BWGFGraphics** (`bwgf_ir` / `.bwgsl`), **Discrete Differential Geometry (DDG)**, **Hardware BVH Ray-Tracing**, **TriadOS DRM/KMS**, and **BriansDB / IGDC** streaming asset decompression.
+**BWGFGPU** is an open-source SystemVerilog graphics accelerator for the [BWGFGraphics](https://github.com/bcroner/BWGFGraphics) stack: a rasterizer with programmable shader cores, a BVH ray tracer, a discrete differential geometry (DDG) curvature engine, display and audio output, and TriadOS drivers. General-purpose compute and SAT work stay on `BriansArch` / `BriansSupercompute`.
 
-## Ecosystem Architecture
-* **Dedicated Graphics & Geometry Silicon:** General-purpose compute and SAT workloads remain on `BriansArch` / `BriansSupercompute`; `BWGFGPU` dedicates 100% of its pipeline to graphics, DDG curvature operators, BVH traversal, and shader wavefronts.
-* **Hardware Units (`rtl/`):**
-  * `rtl/io/bwgf_cmd_proc.sv` — MMIO register file (`0x4000_0000` base) & zero-copy circular DMA ring-buffer command processor (`CMD_IGDC_DECODE`, `CMD_BIND_SHADER`, `CMD_BIND_MESH`, `CMD_DDG_DISPATCH`, `CMD_DRAW_RASTER`, `CMD_TRACE_RAYS`, `CMD_RUN_SHADER`, `CMD_FENCE`).
-  * `rtl/mem/igdc_dma_decoder.sv` — Hardware BriansDB (`.bdb`) / IGDC streaming decompressor targeting L1 scratchpad SRAM.
-  * `rtl/ddg/ddg_core.sv` — Half-edge walker & fixed-point Q16.16 Gaussian angle-defect / cotangent Laplacian ALU.
-  * `rtl/rt/bvh_rt_unit.sv` — 32-entry hardware BVH stack, division-free 3D slab Ray–AABB intersector, Möller–Trumbore triangle intersector, and multi-bounce Fresnel specular reflections (`max_bounces = 2`).
-  * `rtl/raster/tile_rasterizer.sv` — 8×8 tile-based edge-equation rasterizer with perspective-correct attribute/UV interpolation (`Q14` reciprocal `1/Z`), hardware 16-bit Z-Buffer (`0x20000`), ray-traced shadow modulation (`0x1C000`), and `SRC_ALPHA` ROP blending.
-  * `rtl/shader/bwgf_shader_core.sv` & `rtl/shader/bwgf_wavefront_sched.sv` — 8-core 64-bit `bwgf_ir` SIMD wavefront execution cluster (`v0`–`v255`, 128-bit vector registers) with bilinear `TEX_SAMPLE` (`0x43`) and hardware reflection compositing `REFL_BLEND` (`0x44`).
-* **Software Stack & Drivers:**
-  * `include/BWGFGraphics/BWGFGPUAdapter.hpp` — `BWGFGraphics` hardware backend, inline `.bwgsl` assembler, and host-side Surface Area Heuristic (SAH) BVH builder (`build_sah_bvh`).
-  * `drivers/triados/bwgfgpu_drm.hpp` — TriadOS DRM/KMS kernel/userspace UAPI (`BWGF_GET_PARAM`, `BWGF_GEM_CREATE`, `BWGF_SUBMIT`, `BWGF_WAIT_FENCE`, `MODE_SET_CRTC`, `MODE_PAGE_FLIP`) backed by the Device Tree reserved DMA pool (`dts/bwgfgpu.dtsi`).
+## Build and run
 
-## L1 Scratchpad SRAM Memory Map (256K × 64-bit Words)
-
-| Word Offset | Byte Offset | Region |
-| :--- | :--- | :--- |
-| `0x00000` – `0x03FFF` | `0x00000` – `0x1FFFF` | Primary Vertex Buffer Objects (VBOs) |
-| `0x04000` – `0x07FFF` | `0x20000` – `0x3FFFF` | DDG Curvature & Adaptively Tessellated Meshes |
-| `0x0C000` – `0x0FFFF` | `0x60000` – `0x7FFFF` | Texture Memory (`64×64` RGBA8 Bilinear Bank) |
-| `0x10000` – `0x13FFF` | `0x80000` – `0x9FFFF` | Hardware 2-Word BVH AABB Tree Nodes |
-| `0x14000` – `0x17FFF` | `0xA0000` – `0xBFFFF` | Tile Color Attachment / ROP Blend Buffer |
-| `0x18000` – `0x1BFFF` | `0xC0000` – `0xDFFFF` | Multi-Bounce Ray-Traced Specular Reflection Buffer |
-| `0x1C000` – `0x1FFFF` | `0xE0000` – `0xFFFFF` | Hybrid Ray-Traced Shadow Occlusion Mask |
-| `0x20000` – `0x2FFFF` | `0x100000` – `0x17FFFF` | 16-Bit Per-Pixel Hardware Z-Buffer |
-
-## Build & Simulate (Verilator)
 ```bash
-brew install verilator   # macOS (or sudo apt-get install -y verilator build-essential on Ubuntu)
+brew install verilator   # Ubuntu: sudo apt-get install -y verilator build-essential
 
-make sim                 # Top-level RTL testbench -> bwgfgpu_out.ppm
-make backend_demo        # BWGFGraphics full 3D + RT + DDG demo -> engine_bwgfgpu_frame.ppm
-make triados_drm         # TriadOS DRM/KMS GEM + SAH BVH + Z-Buffer demo -> triados_drm_frame.ppm
-make omnibus             # BriansOmnibus MMIO/DMA bridge verification
-make asm                 # Standalone .bwgsl -> .bwgir assembler
+make test                # every unit against a C++ reference model
+make test T=raster       # only the tests whose name contains "raster"
+make bwgsl               # BWGSL compiled by BWGFGraphics, on the GPU and on its reference VM
+make demos               # the four programs below
+make all                 # lint, assembler, tests, demos
 ```
+
+| Target | What it does |
+| :--- | :--- |
+| `make sim` | Raw ring packets: cube curvature, shader readback, ray-traced octahedron → `bwgfgpu_out.ppm` |
+| `make omnibus` | BriansOmnibus bridge over a slow, stalling bus |
+| `make backend_demo` | BWGFGraphics adapter: 256×256 scene in four windows → `engine_bwgfgpu_frame.ppm` |
+| `make triados_drm` | TriadOS DRM/KMS: render, page flip, then TMDS and audio decoded at the far end → `triados_drm_frame.ppm` |
+| `make asm` | Assembles `shaders/*.bwgsl` with the standalone assembler |
+
+Each one checks its own result and exits non-zero if it is wrong.
+
+## Hardware (`rtl/`)
+
+| Unit | |
+| :--- | :--- |
+| `io/bwgf_cmd_proc` | Registers, command ring, fences, interrupts |
+| `mem/bwgf_dma_arbiter`, `bwgf_fb_writer` | Read DMA shared by four clients at any memory latency; framebuffer writes with byte strobes and back-pressure |
+| `mem/igdc_dma_decoder` | Asset loading: raw, run-length, and stored BriansDB IGDC v2 archives |
+| `ddg/ddg_curvature` | Half-edge walk: Gaussian curvature (angle defect) and mean curvature (cotangent Laplacian), with the same definitions as `BwgfManifold` |
+| `ddg/ddg_core` | Adaptive 1-to-4 tessellation with displacement |
+| `rt/bvh_rt_unit` | Exact integer BVH and triangle tests, closest hit, reflections about the surface normal with Schlick Fresnel, soft shadow mask |
+| `raster/tile_rasterizer` | 4× edge coverage, perspective-correct colour and UV, depth, instancing, blending, shadows |
+| `shader/` | Eight fixed-point SIMD cores with lane shuffles, division, roots, logarithms, atomics, barriers and bilinear mipmapped texturing |
+| `display/bwgf_hdmi_phy` | Tear-free scanout to TMDS |
+| `audio/bwgf_av_dma_engine` | PCM ring to I2S and audio packets |
+
+Registers, command formats, memory map and instruction set: **[docs/PROGRAMMING.md](docs/PROGRAMMING.md)**.
+
+## Software
+
+* `include/BWGFGraphics/BWGFGPUAdapter.hpp` — single drop-in header: `.bwgsl` assembler, BVH and half-edge builders, frame submission.
+* `drivers/triados/` — device class and DRM/KMS-style interface (GEM buffers, submit, fences, page flip, audio) over the DMA pool in `dts/bwgfgpu.dtsi`.
+* `backends/bwgfgraphics/bwgfgpu_backend.hpp` — thinner backend on top of the driver.
+* `tb/sim_harness.hpp` — the simulated GPU plus host memory with adjustable latency and stalls.
+
+## Limits
+
+* **Simulation-grade RTL.** It has not been synthesized or timed. The rasterizer computes a whole 8-pixel span, wide divisions included, in one clock, and would need pipelining for an FPGA or a chip.
+* **128×128 pixels per window** (16,384), set by on-chip memory. Larger targets are drawn in windows, repeating the scene for each.
+* **Coded IGDC archives are decompressed in software.** The hardware reads stored ones and reports an error for the rest.
+* **Video is DVI-style TMDS** at one pixel per core clock. Audio packets come out on a separate port, not inside HDMI data islands.
+* **BWGSL runs as `@fragment` and `@compute` only**, compiled with `bwgslc --target=bwgfgpu`. A pixel receives its texture coordinate, position and vertex colour. Normals, curvature and world position do not reach it, so shaders that shade by geometry need the rasterizer to carry more attributes first.
+* **`make synth` needs a Yosys with a full SystemVerilog front end.** The stock parser stops at the first file.
+* Adaptive tessellation does not stitch neighbours, so cracks can appear between split and unsplit triangles. `PBR_GGX` is a screen-space highlight, not a full lighting model.
+
+## License
+
+AGPL-3.0, see `LICENSE`.

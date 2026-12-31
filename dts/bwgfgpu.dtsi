@@ -1,4 +1,4 @@
-// BriansOmnibus / BriansTriadOS Device Tree Binding for BWGFGPU (Rev 0.1)
+// BriansOmnibus / BriansTriadOS Device Tree Binding for BWGFGPU
 / {
     soc {
         bwgfgpu: gpu@40000000 {

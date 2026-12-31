@@ -1,43 +1,64 @@
 VERILATOR ?= verilator
-RTL_SRCS := rtl/top/bwgfgpu_top.sv \
-            rtl/io/bwgf_cmd_proc.sv \
-            rtl/mem/igdc_dma_decoder.sv \
-            rtl/ddg/ddg_core.sv \
-            rtl/rt/bvh_rt_unit.sv \
-            rtl/raster/tile_rasterizer.sv \
-            rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv \
-            rtl/display/bwgf_hdmi_phy.sv rtl/audio/bwgf_av_dma_engine.sv
+CXX       ?= c++
+JOBS      ?= 0
+RTL_SRCS  := $(sort $(wildcard rtl/*/*.sv))
+CXX_HDRS  := $(wildcard rtl/*.hpp include/*/*.hpp drivers/*/*.hpp backends/*/*.hpp tools/*.hpp tb/*.hpp tests/*.hpp)
+LINT      := -Wall -Wno-UNUSED
+# Warnings are fatal in `make lint` only, so a newer Verilator cannot break the simulations
+VFLAGS    := --cc --exe --build -j $(JOBS) -O3 -Wno-fatal -Wno-lint -Wno-style -CFLAGS "-std=c++20 -O2" --top-module bwgfgpu_top
 
-sim:
-	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN \
-		-CFLAGS "-std=c++20" --top-module bwgfgpu_top $(RTL_SRCS) tb/tb_bwgfgpu_top.cpp
-	./obj_dir/Vbwgfgpu_top
+.PHONY: all test lint lint_shader asm sim omnibus backend_demo triados_drm demos bwgsl synth clean
+all: lint asm test bwgsl demos
+
+# $(1) = program name, $(2) = C++ source
+define SIM_PROGRAM
+obj_dir/$(1)/Vbwgfgpu_top: $(RTL_SRCS) $(CXX_HDRS) $(2)
+	mkdir -p obj_dir/$(1)
+	$$(VERILATOR) $$(VFLAGS) -Mdir obj_dir/$(1) $(abspath $(RTL_SRCS) $(2))
+endef
+$(eval $(call SIM_PROGRAM,test,tests/test_gpu.cpp))
+$(eval $(call SIM_PROGRAM,sim,tb/tb_bwgfgpu_top.cpp))
+$(eval $(call SIM_PROGRAM,omnibus,sw/omnibus_bwgfgpu_bridge.cpp))
+$(eval $(call SIM_PROGRAM,backend_demo,backends/bwgfgraphics/bwgfgpu_backend_demo.cpp))
+$(eval $(call SIM_PROGRAM,triados_drm,drivers/triados/triados_drm_demo.cpp))
+
+# Checks every unit against C++ reference models. `make test T=raster` runs the matching tests only.
+test: obj_dir/test/Vbwgfgpu_top
+	./$< $(T)
+
+sim omnibus backend_demo triados_drm: %: obj_dir/%/Vbwgfgpu_top
+	./$<
+
+demos: sim omnibus backend_demo triados_drm
+
+# Compiles BWGSL with BWGFGraphics' compiler, runs it on the simulated GPU and on BWGFGraphics' reference VM, and compares.
+# Needs a BWGFGraphics checkout (0.7 or later): `make bwgsl BWGFGRAPHICS=path`. The default looks next to this repository.
+BWGFGRAPHICS ?= $(firstword $(wildcard BWGFGraphics ../BWGFGraphics ../bwgfgraphics))
+BWGSL_SRCS    = $(abspath $(addprefix $(BWGFGRAPHICS)/src/,bwgf_ir.cpp bwgsl_compiler.cpp bwgf_shader_vm.cpp bwgf_gpu_codegen.cpp))
+obj_dir/bwgsl/Vbwgfgpu_top: $(RTL_SRCS) $(CXX_HDRS) tests/test_bwgsl.cpp $(wildcard $(BWGFGRAPHICS)/src/*.cpp $(BWGFGRAPHICS)/include/bwgf/*.hpp)
+	@test -f "$(BWGFGRAPHICS)/src/bwgf_gpu_codegen.cpp" || { echo "BWGFGraphics 0.7+ not found: git clone https://github.com/bcroner/BWGFGraphics ../BWGFGraphics"; exit 1; }
+	mkdir -p obj_dir/bwgsl
+	$(VERILATOR) $(VFLAGS) -CFLAGS "-I$(abspath $(BWGFGRAPHICS))/include -DBWGSL_SHADER_DIR='\"$(abspath $(BWGFGRAPHICS))/shaders\"'" -Mdir obj_dir/bwgsl $(abspath $(RTL_SRCS) tests/test_bwgsl.cpp) $(BWGSL_SRCS)
+bwgsl: obj_dir/bwgsl/Vbwgfgpu_top
+	./$< $(T)
+
+lint:
+	$(VERILATOR) --lint-only $(LINT) --top-module bwgfgpu_top $(RTL_SRCS)
 
 lint_shader:
-	$(VERILATOR) --lint-only -Wall -Wno-UNUSED rtl/shader/bwgf_shader_core.sv rtl/shader/bwgf_wavefront_sched.sv \
-            rtl/display/bwgf_hdmi_phy.sv rtl/audio/bwgf_av_dma_engine.sv
+	$(VERILATOR) --lint-only $(LINT) --top-module bwgf_wavefront_sched $(sort $(wildcard rtl/shader/*.sv rtl/math/*.sv))
+
+obj_dir/bwgsl_asm: tools/bwgsl_asm.cpp $(CXX_HDRS)
+	mkdir -p obj_dir
+	$(CXX) -std=c++20 -O2 -Wall -Wextra $< -o $@
+
+asm: obj_dir/bwgsl_asm
+	for s in shaders/*.bwgsl; do ./obj_dir/bwgsl_asm $$s obj_dir/$$(basename $$s .bwgsl).bwgir || exit 1; done
+
+# Generic-cell synthesis estimate; needs yosys
+synth:
+	mkdir -p obj_dir
+	yosys -q -s synth/synth_yosys.ys
 
 clean:
-	rm -rf obj_dir bwgfgpu_out.ppm
-
-omnibus:
-	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
-		--top-module bwgfgpu_top $(RTL_SRCS) sw/omnibus_bwgfgpu_bridge.cpp
-	./obj_dir/Vbwgfgpu_top
-
-asm:
-	c++ -std=c++20 -O2 -Wall -Wextra tools/bwgsl_asm.cpp -o obj_dir/bwgsl_asm
-	./obj_dir/bwgsl_asm shaders/ddg_curvature.bwgsl obj_dir/ddg_curvature.bwgir
-
-backend_demo:
-	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
-		--top-module bwgfgpu_top $(RTL_SRCS) backends/bwgfgraphics/bwgfgpu_backend_demo.cpp
-	./obj_dir/Vbwgfgpu_top
-
-triados_drm:
-	$(VERILATOR) --cc --exe --build -j 0 -Wall -Wno-UNUSED -Wno-UNDRIVEN -CFLAGS "-std=c++20" \
-		--top-module bwgfgpu_top $(RTL_SRCS) drivers/triados/triados_drm_demo.cpp
-	./obj_dir/Vbwgfgpu_top
-
-synth:
-	mkdir -p obj_dir && yosys -s synth/synth_yosys.ys
+	rm -rf obj_dir *.ppm

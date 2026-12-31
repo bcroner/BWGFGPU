@@ -12,7 +12,9 @@ int main(int argc, char** argv) {
     if (!ifs) { std::fprintf(stderr, "Cannot open %s\n", argv[1]); return 1; }
     std::ostringstream buf; buf << ifs.rdbuf();
 
-    auto code = bwgf::asm_ir::assemble_bwgsl(buf.str());
+    std::vector<uint64_t> code;
+    try { code = bwgf::asm_ir::assemble_bwgsl(buf.str()); }
+    catch (const std::exception& e) { std::fprintf(stderr, "%s: %s\n", argv[1], e.what()); return 1; }
     auto pkt  = bwgf::asm_ir::build_bind_shader_packet(0x2500'0000ULL, static_cast<uint32_t>(code.size()), 0);
 
     std::printf("Assembled %zu bwgf_ir instructions from %s:\n", code.size(), argv[1]);
@@ -26,6 +28,7 @@ int main(int argc, char** argv) {
     if (argc >= 3) {
         std::ofstream ofs(argv[2], std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size() * 8));
+        if (!ofs) { std::fprintf(stderr, "Cannot write %s\n", argv[2]); return 1; }
         std::printf("Wrote %zu bytes to %s\n", code.size() * 8, argv[2]);
     }
     return 0;
