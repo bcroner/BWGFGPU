@@ -313,9 +313,9 @@ static void test_raster() {
     r.clear(); r.draw(1 | DRAW_USE_TABLE); CHECK(r.go()); CHECK(r.fb()[2 * 128 + 2] == 0xFF000000 && r.fb()[12 * 128 + 12] == 0xFFFFFFFF);
 }
 
-// The rasterizer's pictures, bit for bit. The checksums were recorded from the first rasterizer, which
+// Pictures, bit for bit. The checksums were recorded from the first rasterizer, which
 // computed every span in one clock with combinational dividers; the plane-equation one must match it
-// exactly. BWGF_RECORD=1 prints the checksums instead of checking them.
+// exactly. So must the highlight instruction and the ray tracer, which have since been split into steps. BWGF_RECORD=1 prints the checksums instead of checking them.
 static void test_exact() {
     static const uint64_t want[] = {
         0xC96E8CC1AAFE5521ULL, 0xB6D4954E31F774E3ULL, 0x374285797DD8A4A7ULL, 0x6DC9FFCA56BE6B40ULL,
@@ -323,7 +323,8 @@ static void test_exact() {
         0xC8A178110661EC35ULL, 0x97D623562C7AE14AULL, 0x676F50BA8F4FA79FULL, 0x9223AF76474148ABULL,
         0x30E4D130D5FEC9AAULL, 0x583531018E4C1371ULL, 0x5A7018E6E3E4C8E2ULL, 0xE248AFF2D5E06288ULL,
         0xB684F10B8220538EULL, 0x672899F9B1DBD246ULL, 0xCFA43D3D24A0BAE1ULL, 0x125606DD4CC743B2ULL,
-        0x4DC72666BD15F54DULL};
+        0x4DC72666BD15F54DULL, 0x1F896E901DAC65AFULL, 0x963E1CFDB7D9520EULL, 0xAFFAD698B4D30803ULL,
+        0x3F43E31C6102A6ECULL, 0xDFD3CA12AA3BA03EULL, 0x3E621512716C436BULL};
     std::mt19937 rng(20261231);
     std::vector<uint64_t> got;
     Rig r;
@@ -362,6 +363,17 @@ static void test_exact() {
     r.cmd(CmdOpcode::CMD_SET_WINDOW, 0, 0, {uint64_t(61) << 48 | uint64_t(83) << 32 | uint64_t(29) << 16 | 19});
     r.clear(0xFF405060); r.draw(6); r.draw(2 | DRAW_SHADE, 0); CHECK(r.go()); sum();
     r.clear(0xFF405060); r.draw(3 | DRAW_CLEAR_AND_SHADE, 40); CHECK(r.go()); sum();
+    // the highlight instruction at three roughnesses, then rays: reflections, the camera's view, shadows under a draw
+    r.cmd(CmdOpcode::CMD_SET_WINDOW, 0, 0, {uint64_t(128) << 48 | uint64_t(128) << 32});
+    int pc = 80;
+    for (int rough : {44, 0, 200}) {
+        r.shader(std::string(alpha) + "PBR_GGX v2, v252, v250, " + std::to_string(rough) + "\nOR v254, v2, v1\nHALT\n", pc);
+        r.clear(0xFF102030); r.draw(1 | DRAW_CLEAR_AND_SHADE, pc); CHECK(r.go()); sum(); pc += 20;
+    }
+    auto scene = tris(16, 60); for (auto& v : scene) { v.z = uint16_t(0x0800 + v.z % 0x3800); v.abgr |= 0xFF000000; }
+    r.clear(0xFF000000); r.mesh(scene, 0, true); r.trace(3); CHECK(r.go()); sum();
+    r.trace(2, TRACE_FROM_CAMERA); CHECK(r.go()); sum();
+    r.clear(0xFF000000); r.trace(0); r.draw(); CHECK(r.go()); sum();
     CHECK(r.errors() == 0);
     if (std::getenv("BWGF_RECORD")) { for (uint64_t h : got) std::printf("0x%016llXULL, ", (unsigned long long)h); std::printf("\n"); return; }
     CHECK(got.size() == std::size(want), "%zu pictures", got.size());

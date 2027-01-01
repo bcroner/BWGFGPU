@@ -85,6 +85,7 @@ for key, (base, name, _) in sorted(first.items(), key=lambda kv: kv[1][2]):
                 opt_clean; tee -o {key}.{n}.stat stat {LIBS}""", log, 1500)
             out = open(log, errors="replace").read() if os.path.exists(log) else ""
             d = re.findall(r"Delay = *([\d.]+) ps", out)
+            if not rc and not d and "ABC" not in out: best = [0.0, 0.0, "", ""]; break       # nothing but memory
             if rc or not d: continue
             ends = re.findall(r"Start-point = \S+ \((.*?)\)\.\s+End-point = \S+ \((.*?)\)\.", out)
             area = re.findall(r"Chip area for .*?: ([\d.]+)", open(f"{key}.{n}.stat").read())
