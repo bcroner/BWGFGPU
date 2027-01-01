@@ -26,7 +26,8 @@ Wires add 31% to 56% to the cells-only figure. Hold times are met in all three.
 ## What was not
 
 - **Detailed routing of the three blocks.** It ran on one 3,224-cell multiplier, which finished with no design-rule
-  violations and a period 5 ps shorter than its global-route estimate. See the note at the end for the shader core.
+  violations and a period 5 ps shorter than its global-route estimate. The shader core (`--route`) was tried twice and ran
+  out of memory both times on a 15 GB machine, 70% of the way through its first pass; it needs a larger one.
 - **The GPU as one piece.** Wires between blocks, the other blocks (all much smaller), and the 2 MB memory are not in it.
 - **Slow corner, voltage drop, crosstalk, ageing.** A slow-corner signoff usually costs more than the 6% that is spare.
 - **The 1.5 times speed-up from ASAP7 to a 2 nm-class process** is an assumption, not a measurement.
@@ -56,6 +57,7 @@ The cost is clocks: the demos take 21% to 43% more than before any of this work 
 | Cells-only timing said 2.1 ns; the same block with wires said 3.4 ns | Cells-only timing misses fan-out entirely. A control signal that reaches thousands of registers costs a nanosecond by itself once it has to be wired. |
 | Two runs of the same rasteriser differed by 200 ps after a change of register names only | A result within 200 ps of the target is not a pass. Keep changing the design until the margin is larger than the noise. |
 | Timing-driven placement of 400,000 cells ran past an hour on two processors | Large blocks are placed for wire length and sized once afterwards: 20 minutes. |
+| Detailed routing of a 52,000-cell block needs more than 15 GB | Find out what a step costs on a small block first: the 3,224-cell multiplier took six minutes to route, which already said the large blocks were out of reach here. |
 | Two large blocks at once ran out of memory and one was killed without a message | 8 GB each. One at a time, and write the reports before the long steps. |
 | `initialize_floorplan` and `make_tracks` crash in the `openroad` Python package | Their Python equivalents work. The script calls those, and runs the Tcl one command at a time so the log shows where a run stopped. |
 | A wait loop read the log of the run before | Remove old results before starting a run that will write them. |
