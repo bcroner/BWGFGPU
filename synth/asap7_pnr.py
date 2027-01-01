@@ -55,9 +55,10 @@ if not os.path.exists(net) or os.path.getmtime(net) < os.path.getmtime("gpu.il")
     # the RTLIL format keeps the name counter, so it is preferred when nothing had to change
     load = f"read_json {out}/flat2.json" if n else f"read_rtlil {out}/flat.il"
     best = None
-    # No buffering or sizing here. Without knowing where the cells are, ABC drives a net of thousands of
-    # loads with a chain of fifty buffers, and every link of the chain later costs a wire.
-    for k, abc in enumerate(("+strash;&get,-n;&dch,-f;&nf;&put;topo;stime,-p", "+strash;&get,-n;&nf;&put;topo;stime,-p")):
+    # No buffering or sizing in ABC. Without knowing where the cells are, it drove one net of thousands of
+    # loads with a chain of fifty buffers, and every link of that chain later cost a wire. OpenROAD-flow-scripts'
+    # own recipe (rebuild for depth, buffer, let OpenROAD remove the buffers) came out 1 ns slower here.
+    for k, abc in enumerate(("+strash;&get,-n;&dch,-f;&nf;&put;topo;stime,-p",)):
         yosys(f"""{load}; hierarchy -top blk
             opt_expr -mux_undef; wreduce; peepopt; opt -full; wreduce; opt
             memory_map; opt -fast; booth; alumacc; opt -fast; techmap -map +/choices/kogge-stone.v; techmap; opt -fast
@@ -69,11 +70,9 @@ if not os.path.exists(net) or os.path.getmtime(net) < os.path.getmtime("gpu.il")
             opt_clean -purge
             tee -o {out}/stat{k}.txt stat {LIBS}
             write_verilog -noattr -noexpr -nohex -nodec {out}/net{k}.v""", f"{out}/map{k}.log")
-        d = float(re.findall(r"Delay = *([\d.]+) ps", open(f"{out}/map{k}.log", errors="replace").read())[-1])
-        print(f"{block}: mapping {k}: {d:.0f} ps of cells", flush=True)
+        d = float(re.findall(r"Delay = *([\d.]+) ps", open(f"{out}/map{k}.log", errors="replace").read())[-1])   # unbuffered: only to pick one
         if best is None or d < best[0]: best = (d, k)
     os.replace(f"{out}/net{best[1]}.v", net)
-    json.dump({"cells_only_ps": best[0]}, open(f"{out}/synth.json", "w"))
 
 drv = f"""
 import math, openroad
@@ -120,7 +119,7 @@ stages = re.findall(r"STAGE (\S+)\s+wns\s+(-?[\d.]+) tns\s+(-?[\d.]+) hold\s+(-?
 for s in stages: print(f"{block}: {s[0]:14} slack {float(s[1]):8.0f} ps  hold {float(s[3]):6.0f} ps  {int(s[4]):7d} cells  {int(s[5]):5d} s", flush=True)
 if not stages or "TCLERROR" in text or (rc and not os.path.exists(f"{out}/worst_reg_path.rpt")): sys.exit(f"{block}: OpenROAD stopped, see {log}\n" + text[-1500:])
 last = stages[-1]
-res = json.load(open(f"{out}/synth.json"))
+res = {}
 area = re.search(r"Design area (\d+) u\^2 (\d+)% utilization", text)
 wl = re.findall(r"Total wire ?length(?: =|:) (\d+) um", text)
 reg = re.findall(r"(-?[\d.]+)\s+slack", open(f"{out}/worst_reg_path.rpt").read())
@@ -134,4 +133,4 @@ res.update(block=block, target_ps=PERIOD, stage=last[0], slack_ps=float(last[1])
            detailed_routed=ROUTE, drc=drc, stages=[[s[0], float(s[1]), int(s[4])] for s in stages])
 json.dump(res, open(f"{out}/result.json", "w"), indent=1)
 print(f"{block}: shortest clock period with wires {res['min_period_ps']:.0f} ps, ports given a fifth of the period on each side "
-      f"(register to register {res['reg_to_reg_ps']:.0f}, cells alone {res['cells_only_ps']:.0f}); wanted {PERIOD:.0f}")
+      f"(register to register {res['reg_to_reg_ps']:.0f}); wanted {PERIOD:.0f}")
