@@ -9,7 +9,7 @@ pixel clock of a 2560 x 1600 screen at 120 Hz.
 | Block | Cells | Cell area | Shortest period, cells only | with wires | Clock on 2 nm-class | Spare |
 |---|---|---|---|---|---|---|
 | Shader core (one of eight, with its divider, root and logarithm) | 55,651 | 6,849 um2 | 1,772 ps | 2,329 ps | 644 MHz | 16% |
-| Rasteriser (with 24 multipliers and 63 dividers) | 287,795 | 41,149 um2 | 1,929 ps | 2,568 ps | 584 MHz | 7% |
+| Rasteriser (with 24 multipliers and 63 dividers) | 287,795 | 41,149 um2 | 1,940 ps | 2,568 ps | 584 MHz | 7% |
 | Ray tracer | 401,358 | 55,777 um2 | 1,679 ps | 2,618 ps | 573 MHz | 6% |
 
 Wires add 31% to 56% to the cells-only figure. Hold times are met in all three.
