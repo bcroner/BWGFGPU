@@ -51,7 +51,7 @@ Registers, command formats, memory map and instruction set: **[docs/PROGRAMMING.
 
 ## Limits
 
-* **Timed by cell delays only.** `make timing` maps each module to ASAP7 cells and fails if any path between registers is longer than 2.7 ns; the longest is about 2.0 ns. That leaves out wires, clock skew and the memories, and nothing has been placed or routed. Multiplications and divisions that once sat between two registers now take several clocks: a triangle costs about 100 clocks to set up and a span 25 to 40 before its pixels.
+* **Timed by cell delays only.** `make timing` maps each module to ASAP7 cells and fails if any path between registers is longer than 2.7 ns; the longest is about 2.1 ns. That leaves out wires, clock skew and the memories, and nothing has been placed or routed. Multiplications and divisions that once sat between two registers now take several clocks: a triangle costs about 100 clocks to set up and a span 25 to 40 before its pixels.
 * **128×128 pixels per window** (16,384), set by on-chip memory. Larger targets are drawn in windows, repeating the scene for each.
 * **Coded IGDC archives are decompressed in software.** The hardware reads stored ones and reports an error for the rest.
 * **Video is DVI-style TMDS** at one pixel per core clock. Audio packets come out on a separate port, not inside HDMI data islands.
