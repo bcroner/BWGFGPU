@@ -65,7 +65,7 @@ module tile_rasterizer (
     typedef enum logic [5:0] {
         IDLE, DRAW_DIV, CLR_Z, CLR_C, CLR_S, CLR_R, INST_RD_REQ, INST_RD_LATCH, INST_RD_CAP,
         V_RD_REQ, V_RD_LATCH, V_RD_CAP, TRI_WINV, TRI_EDGES, TRI_AREA, TRI_BASE, TRI_CONST, TRI_T0, TRI_SX, TRI_SY,
-        SPAN_INIT, SPAN_WALK, SPAN_WAIT, TILE_ROW, TILE_WAIT_SHADE,
+        SPAN_INIT, SPAN_WALK, SPAN_WAIT, TILE_LOD, TILE_ROW, TILE_WAIT_SHADE,
         Z_READ, Z_LATCH, Z_TEST, C_LATCH, C_CAP, S_CAP, BLEND, COLOR_WRITE, Z_WRITE, NEXT_LANE,
         STEP_A, STEP_B, STEP_C, STEP_LINE, NEXT_TRI, FINISH
     } state_t;
@@ -298,6 +298,7 @@ module tile_rasterizer (
         return den0[i] ? {8'd0, vv_q16[0], 8'd0, vu_q16[0]} : {8'd0, q_v[i], 8'd0, q_u[i]};
     endfunction
     wire [63:0] uv_down = den0_d ? {8'd0, vv_q16[0], 8'd0, vu_q16[0]} : {8'd0, q_vd, 8'd0, q_ud};
+    logic [2:0] span_lod_q;                 // held for TILE_ROW: the three quotients to a level is a clock's work
     wire [2:0]  span_lod = calc_lod(uv_of({1'b0, first}), uv_of({1'b0, first} + 4'd1), uv_down);   // one mip level per span
 
     // ---------------- stepping the sums from span to span ----------------
@@ -465,8 +466,9 @@ module tile_rasterizer (
                     if (li == (shade ? 4'd8 : 4'd7)) begin wait_cnt <= shade ? 6'd24 : 6'd16; state <= SPAN_WAIT; end
                 end
                 SPAN_WAIT: if (s_walk) ;                               // the last lane is in its second step
-                    else if (!any || wait_cnt == 6'd0) state <= TILE_ROW; else wait_cnt <= wait_cnt - 6'd1;
+                    else if (!any || wait_cnt == 6'd0) state <= TILE_LOD; else wait_cnt <= wait_cnt - 6'd1;
 
+                TILE_LOD: begin span_lod_q <= span_lod; state <= TILE_ROW; end
                 TILE_ROW: begin
                     tile_base_x <= tx; tile_base_y <= ty + 16'(ry);
                     for (int i = 0; i < 8; i++) begin
@@ -476,7 +478,7 @@ module tile_rasterizer (
                         lane_z[i]         <= !hit ? 16'hFFFF : denz0[i] ? vz[0] : q_z[i];
                         lane_col[i]       <= hit ? col : 32'd0;
                         tile_lane_vcol[i] <= hit ? col : 32'd0;
-                        tile_lane_uv[i]   <= (hit && shade) ? {span_lod, 5'd0, uv[55:32], uv[31:0]} : 64'd0;
+                        tile_lane_uv[i]   <= (hit && shade) ? {span_lod_q, 5'd0, uv[55:32], uv[31:0]} : 64'd0;
                     end
                     if (!any) begin lx <= 3'd7; state <= NEXT_LANE; end
                     else begin lx <= 3'd0; tile_disp_req <= shade; state <= shade ? TILE_WAIT_SHADE : Z_READ; end
