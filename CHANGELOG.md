@@ -3,6 +3,7 @@
 ## Unreleased (after v1.6.0)
 
 ### Added
+- `make pnr`: the shader core, rasteriser and ray tracer placed and globally routed on ASAP7 with OpenROAD; all three meet the 541 MHz target with wires (docs/TIMING.md). To get there the ray tracer's and rasteriser's arithmetic was spread over more steps; pictures are unchanged, and the demos take 21% to 43% more clocks than v1.6.
 - `make timing`: every module mapped to an open 7 nm cell library, with a limit on the longest path. `make test` has a group, `exact`, that holds 27 pictures to the bit.
 - Shader cores can run compiled BWGSL: lane shuffles, RGBA8 pack and unpack, minimum and maximum, division, square root, log2, exp2, integer and bitwise operations, equality and branch-if-zero. `bwgslc --target=bwgfgpu` in BWGFGraphics 0.7 compiles to them, and `make bwgsl` checks the results against BWGFGraphics' reference VM.
 - `CMD_DISPATCH_COMPUTE` runs a program over an x × y × z grid; `ATOMIC_ADD` and `BARRIER`; push constants.

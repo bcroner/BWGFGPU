@@ -7,7 +7,7 @@ LINT      := -Wall -Wno-UNUSED
 # Warnings are fatal in `make lint` only, so a newer Verilator cannot break the simulations
 VFLAGS    := --cc --exe --build -j $(JOBS) -O3 -Wno-fatal -Wno-lint -Wno-style -CFLAGS "-std=c++20 -O2" --top-module bwgfgpu_top
 
-.PHONY: all test lint lint_shader asm sim omnibus backend_demo triados_drm demos bwgsl synth timing clean
+.PHONY: all test lint lint_shader asm sim omnibus backend_demo triados_drm demos bwgsl synth timing pnr clean
 all: lint asm test bwgsl demos
 
 # $(1) = program name, $(2) = C++ source
@@ -66,6 +66,13 @@ synth:
 TIMING_PS ?= 2700
 timing:
 	python3 synth/asap7_timing.py --limit $(TIMING_PS)
+
+# Place and route the three largest blocks on ASAP7 with OpenROAD and report their timing with wires.
+# After `make timing`. Needs `pip install openroad` (OPENROAD_PYTHON=python that has it) and ASAP7=a copy of
+# OpenROAD-flow-scripts' flow/platforms/asap7. About 25 minutes and 8 GB for each large block.
+PNR_PS ?= 2773
+pnr:
+	for b in bwgf_shader_core bvh_rt_unit tile_rasterizer; do python3 synth/asap7_pnr.py $$b --period $(PNR_PS) || exit 1; done
 
 clean:
 	rm -rf obj_dir *.ppm

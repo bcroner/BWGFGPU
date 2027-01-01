@@ -12,6 +12,7 @@ make test T=raster       # only the tests whose name contains "raster"
 make bwgsl               # BWGSL compiled by BWGFGraphics, on the GPU and on its reference VM
 make demos               # the four programs below
 make timing              # the longest logic path in each module, on an open 7 nm cell library
+make pnr                 # place and route the three largest blocks; their timing with wires
 make all                 # lint, assembler, tests, demos
 ```
 
@@ -51,7 +52,7 @@ Registers, command formats, memory map and instruction set: **[docs/PROGRAMMING.
 
 ## Limits
 
-* **Timed by cell delays only.** `make timing` maps each module to ASAP7 cells and fails if any path between registers is longer than 2.7 ns; the longest is about 2.1 ns. That leaves out wires, clock skew and the memories, and nothing has been placed or routed. Multiplications and divisions that once sat between two registers now take several clocks: a triangle costs about 100 clocks to set up and a span 25 to 40 before its pixels.
+* **Placed and globally routed, block by block, on an open 7 nm library.** `make timing` holds every module to 2.7 ns of cell delay. `make pnr` places and routes the three largest blocks with OpenROAD: with wires and a clock tree the slowest, the ray tracer, needs 2.62 ns against a target of 2.77 (about 570 MHz on a 2 nm-class process, where the screen needs 541). That is 6% spare at a typical corner, before detailed routing of the large blocks, the wires between blocks and a slow-corner signoff. [docs/TIMING.md](docs/TIMING.md) has the numbers and what is left out. Multiplications and divisions take several clocks: a triangle costs about 100 clocks to set up and a span 25 to 40 before its pixels.
 * **128×128 pixels per window** (16,384), set by on-chip memory. Larger targets are drawn in windows, repeating the scene for each.
 * **Coded IGDC archives are decompressed in software.** The hardware reads stored ones and reports an error for the rest.
 * **Video is DVI-style TMDS** at one pixel per core clock. Audio packets come out on a separate port, not inside HDMI data islands.
