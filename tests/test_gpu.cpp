@@ -313,6 +313,61 @@ static void test_raster() {
     r.clear(); r.draw(1 | DRAW_USE_TABLE); CHECK(r.go()); CHECK(r.fb()[2 * 128 + 2] == 0xFF000000 && r.fb()[12 * 128 + 12] == 0xFFFFFFFF);
 }
 
+// The rasterizer's pictures, bit for bit. The checksums were recorded from the first rasterizer, which
+// computed every span in one clock with combinational dividers; the plane-equation one must match it
+// exactly. BWGF_RECORD=1 prints the checksums instead of checking them.
+static void test_exact() {
+    static const uint64_t want[] = {
+        0xC96E8CC1AAFE5521ULL, 0xB6D4954E31F774E3ULL, 0x374285797DD8A4A7ULL, 0x6DC9FFCA56BE6B40ULL,
+        0xDF964622EE4A5239ULL, 0x5C35F6EDCAC8E48BULL, 0xEEEA58EF4F23B7BBULL, 0x6BB8721D6DA375B2ULL,
+        0xC8A178110661EC35ULL, 0x97D623562C7AE14AULL, 0x676F50BA8F4FA79FULL, 0x9223AF76474148ABULL,
+        0x30E4D130D5FEC9AAULL, 0x583531018E4C1371ULL, 0x5A7018E6E3E4C8E2ULL, 0xE248AFF2D5E06288ULL,
+        0xB684F10B8220538EULL, 0x672899F9B1DBD246ULL, 0xCFA43D3D24A0BAE1ULL, 0x125606DD4CC743B2ULL,
+        0x4DC72666BD15F54DULL};
+    std::mt19937 rng(20261231);
+    std::vector<uint64_t> got;
+    Rig r;
+    auto sum = [&] { uint64_t h = 1469598103934665603ULL; for (uint32_t px : r.fb()) { h ^= px; h *= 1099511628211ULL; } got.push_back(h); };
+    auto tris = [&](int n, int span) {
+        std::vector<Vertex> m;
+        for (int i = 0; i < n; ++i) {
+            const int cx = int(rng() % 150), cy = int(rng() % 150), kind = int(rng() % 8);
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t a = (rng() % 3 == 0) ? (rng() & 255) << 24 : 0xFF000000;     // some translucent, a few invisible
+                m.push_back({uint16_t(std::clamp(cx + int(rng() % span) - span / 2, 0, 170)), uint16_t(std::clamp(cy + int(rng() % span) - span / 2, 0, 170)),
+                             uint16_t(kind == 0 ? rng() % 0x300 : 0x100 + rng() % 0xFE00), uint16_t(rng()), uint16_t(rng()), a | uint32_t(rng() & 0xFFFFFF)});
+            }
+            if (kind == 1) m[m.size() - 1] = m[m.size() - 2];                               // no area
+            if (kind == 2) { m[m.size() - 1].x = uint16_t(m[m.size() - 3].x + 1); m[m.size() - 1].y = uint16_t(m[m.size() - 3].y + 1); }   // a sliver
+        }
+        return m;
+    };
+    const char* alpha = "MOV v1, 0xFF000000\n";
+    r.shader(std::string(alpha) + "OR v254, v251, v1\nHALT\n", 0);                                               // u
+    r.shader(std::string(alpha) + "SHUF v2, v251, v251, 0x8881\nOR v254, v2, v1\nHALT\n", 20);                   // v, under the mip level
+    r.shader(std::string(alpha) + "SHUF v2, v251, v251, 0x8881\nSHR v3, v2, zero, 29\nOR v254, v3, v1\nHALT\n", 40);   // the mip level
+    r.shader(std::string(alpha) + "OR v254, v252, v1\nHALT\n", 60);                                              // the vertex colour
+    for (int scene = 0; scene < 3; ++scene) {
+        const auto m = tris(scene == 2 ? 60 : 24, scene == 0 ? 90 : scene == 1 ? 30 : 12);
+        r.clear(0xFF102030); r.mesh(m); r.draw(); CHECK(r.go()); sum();
+        for (uint64_t pc : {0, 20, 40, 60}) { r.clear(0xFF102030); r.draw(1 | DRAW_CLEAR_AND_SHADE, pc); CHECK(r.go()); sum(); }
+        r.draw(1 | DRAW_SHADE, 0); CHECK(r.go()); sum();                                                       // over what is there
+    }
+    // instances: offsets off every side, depth offsets, tints; then inside a window
+    auto inst = [](int dx, int dy, int dz, int tint) { return uint64_t(tint) << 48 | uint64_t(uint16_t(dz)) << 32 | uint64_t(uint16_t(dy)) << 16 | uint16_t(dx); };
+    const auto m = tris(10, 50);
+    r.clear(0xFF000000); r.mesh(m);
+    r.load({inst(-60, -45, 0, 0), inst(70, -20, 0x1000, 0x7C1F), inst(-30, 80, -0x2000, 0x03E0), inst(25, 31, 300, 0x4210), inst(-150, 0, 0, 0), inst(0, 0, -0x7000, 0x7FFF)}, sram::INSTANCES);
+    r.draw(6); CHECK(r.go()); sum();
+    r.cmd(CmdOpcode::CMD_SET_WINDOW, 0, 0, {uint64_t(61) << 48 | uint64_t(83) << 32 | uint64_t(29) << 16 | 19});
+    r.clear(0xFF405060); r.draw(6); r.draw(2 | DRAW_SHADE, 0); CHECK(r.go()); sum();
+    r.clear(0xFF405060); r.draw(3 | DRAW_CLEAR_AND_SHADE, 40); CHECK(r.go()); sum();
+    CHECK(r.errors() == 0);
+    if (std::getenv("BWGF_RECORD")) { for (uint64_t h : got) std::printf("0x%016llXULL, ", (unsigned long long)h); std::printf("\n"); return; }
+    CHECK(got.size() == std::size(want), "%zu pictures", got.size());
+    for (size_t i = 0; i < got.size() && i < std::size(want); ++i) CHECK(got[i] == want[i], "picture %zu differs", i);
+}
+
 static void test_texture() {
     Rig r;
     std::vector<uint64_t> tex(5440);
@@ -536,7 +591,7 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     const std::string filter = argc > 1 ? argv[1] : "";
     const std::pair<const char*, void (*)()> tests[] = {{"assembler", test_assembler}, {"assets", test_assets}, {"commands", test_commands}, {"curvature", test_curvature}, {"tessellation", test_tessellation}, {"shader", test_shader}, {"vector", test_vector_ops}, {"compute", test_compute},
-        {"raster", test_raster}, {"texture", test_texture}, {"raytrace", test_raytrace}, {"windows", test_windows}, {"display", test_display}, {"audio", test_audio}, {"adapter", test_adapter}, {"drm", test_drm}};
+        {"raster", test_raster}, {"exact", test_exact}, {"texture", test_texture}, {"raytrace", test_raytrace}, {"windows", test_windows}, {"display", test_display}, {"audio", test_audio}, {"adapter", test_adapter}, {"drm", test_drm}};
     int ran = 0;
     for (auto& [name, fn] : tests) {
         if (std::string(name).find(filter) == std::string::npos) continue;
