@@ -11,6 +11,7 @@ make test                # every unit against a C++ reference model
 make test T=raster       # only the tests whose name contains "raster"
 make bwgsl               # BWGSL compiled by BWGFGraphics, on the GPU and on its reference VM
 make demos               # the four programs below
+make timing              # the longest logic path in each module, on an open 7 nm cell library
 make all                 # lint, assembler, tests, demos
 ```
 
@@ -50,12 +51,12 @@ Registers, command formats, memory map and instruction set: **[docs/PROGRAMMING.
 
 ## Limits
 
-* **Simulation-grade RTL.** It has not been synthesized or timed. The rasterizer computes a whole 8-pixel span, wide divisions included, in one clock, and would need pipelining for an FPGA or a chip.
+* **Timed by cell delays only.** `make timing` maps each module to ASAP7 cells and fails if any path between registers is longer than 2.7 ns; the longest is about 2.0 ns. That leaves out wires, clock skew and the memories, and nothing has been placed or routed. Multiplications and divisions that once sat between two registers now take several clocks: a triangle costs about 100 clocks to set up and a span 25 to 40 before its pixels.
 * **128×128 pixels per window** (16,384), set by on-chip memory. Larger targets are drawn in windows, repeating the scene for each.
 * **Coded IGDC archives are decompressed in software.** The hardware reads stored ones and reports an error for the rest.
 * **Video is DVI-style TMDS** at one pixel per core clock. Audio packets come out on a separate port, not inside HDMI data islands.
 * **BWGSL runs as `@fragment` and `@compute` only**, compiled with `bwgslc --target=bwgfgpu`. A pixel receives its texture coordinate, position and vertex colour. Normals, curvature and world position do not reach it, so shaders that shade by geometry need the rasterizer to carry more attributes first.
-* **`make synth` needs a Yosys with a full SystemVerilog front end.** The stock parser stops at the first file.
+* **`make synth` and `make timing` need a Yosys with a full SystemVerilog front end**, such as the slang reader in the OSS CAD Suite. The stock parser stops at the first file.
 * Adaptive tessellation does not stitch neighbours, so cracks can appear between split and unsplit triangles. `PBR_GGX` is a screen-space highlight, not a full lighting model.
 
 ## License

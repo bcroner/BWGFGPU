@@ -30,3 +30,15 @@ jobs:
         run: make bwgsl BWGFGRAPHICS=BWGFGraphics
       - name: Run the self-checking demos
         run: make demos
+
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Yosys with the slang reader (OSS CAD Suite)
+        run: |
+          curl -fL https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-01/oss-cad-suite-linux-x64-20261201.tgz | tar xz
+          echo "YOSYS=$PWD/oss-cad-suite/bin/yosys" >> "$GITHUB_ENV"
+      - name: Longest path of every module, ASAP7 cells
+        run: make timing
