@@ -174,9 +174,14 @@ stages = re.findall(r"STAGE (\S+)\s+wns\s+(-?[\d.]+) tns\s+(-?[\d.]+) hold\s+(-?
 for s in stages: print(f"top: {s[0]:14} slack {float(s[1]):8.0f} ps  hold {float(s[3]):6.0f} ps  {int(s[4]):7d} cells  {int(s[5]):5d} s", flush=True)
 if not stages or "TCLERROR" in text or rc: sys.exit(f"top: OpenROAD stopped, see {log}\n" + text[-1500:])
 last = stages[-1]
+# Paths that end at a port depend on what is outside and on where the ports are put; they are reported apart.
+ends = re.findall(r"^(\S+) \(\S+\)\s+-?\d+\s+-?\d+\s+(-?\d+)", open(f"{out}/endpoints.rpt").read(), flags=re.M)
+inside = min(int(s) for n, s in ends if "/" in n or "$" in n)
+ports = min([int(s) for n, s in ends if not ("/" in n or "$" in n)] or [0])
 fp = re.search(r"FLOORPLAN die (\d+) x (\d+) um", text)
-res = dict(corner=CORNER, vt=VT, target_ps=PERIOD, stage=last[0], slack_ps=float(last[1]), min_period_ps=PERIOD - float(last[1]), hold_slack_ps=float(last[3]),
+res = dict(corner=CORNER, vt=VT, target_ps=PERIOD, stage=last[0], slack_ps=float(last[1]), min_period_ps=PERIOD - inside, inside_slack_ps=inside, port_slack_ps=ports,  hold_slack_ps=float(last[3]),
            cells=int(last[4]), seconds=int(last[5]), die_um=[int(fp.group(1)), int(fp.group(2))], sram_side_um=SRAM_SIDE, sram_clk_to_q_ps=SRAM_CLK_TO_Q,
            stages=[[s[0], float(s[1]), int(s[4])] for s in stages])
 json.dump(res, open(f"{out}/result.json", "w"), indent=1)
-print(f"top: shortest clock period of the whole GPU {res['min_period_ps']:.0f} ps at {CORNER}; wanted {PERIOD:.0f}")
+print(f"top: shortest clock period of the whole GPU {res['min_period_ps']:.0f} ps at {CORNER}, between its own registers, blocks and memory; "
+      f"wanted {PERIOD:.0f}. Worst path to a port: slack {ports} ps with a fifth of the period outside.")
