@@ -6,7 +6,9 @@ read_verilog -sv rtl/display/bwgf_hdmi_phy.sv
 read_verilog -sv rtl/io/bwgf_cmd_proc.sv
 read_verilog -sv rtl/math/bwgf_seq_atan2.sv
 read_verilog -sv rtl/math/bwgf_seq_div.sv
+read_verilog -sv rtl/math/bwgf_seq_divu.sv
 read_verilog -sv rtl/math/bwgf_seq_log2exp2.sv
+read_verilog -sv rtl/math/bwgf_seq_mul.sv
 read_verilog -sv rtl/math/bwgf_seq_sqrt.sv
 read_verilog -sv rtl/mem/bwgf_dma_arbiter.sv
 read_verilog -sv rtl/mem/bwgf_fb_writer.sv

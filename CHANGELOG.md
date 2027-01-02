@@ -3,6 +3,8 @@
 ## Unreleased (after v1.6.0)
 
 ### Added
+- `make pnr`: the shader core, rasteriser and ray tracer placed and globally routed on ASAP7 with OpenROAD, then the whole GPU placed around them with a stand-in memory. Whole GPU: 539 MHz at a typical corner against 541 wanted, 375 MHz at the slow corner (docs/TIMING.md). Blocks keep their own copies of reset and settings. To get there the ray tracer's and rasteriser's arithmetic was spread over more steps; pictures are unchanged, and the demos take 21% to 43% more clocks than v1.6.
+- `make timing`: every module mapped to an open 7 nm cell library, with a limit on the longest path. `make test` has a group, `exact`, that holds 27 pictures to the bit.
 - Shader cores can run compiled BWGSL: lane shuffles, RGBA8 pack and unpack, minimum and maximum, division, square root, log2, exp2, integer and bitwise operations, equality and branch-if-zero. `bwgslc --target=bwgfgpu` in BWGFGraphics 0.7 compiles to them, and `make bwgsl` checks the results against BWGFGraphics' reference VM.
 - `CMD_DISPATCH_COMPUTE` runs a program over an x × y × z grid; `ATOMIC_ADD` and `BARRIER`; push constants.
 - `synth/` scripts.
@@ -26,6 +28,10 @@
 - The demos passed while drawing an empty frame.
 
 ### Changed (check these if you have code of your own on top)
+- No long arithmetic between registers any more; the longest path fell from about 185 ns to about 2 ns on ASAP7 cells, and the rasterizer's logic shrank to about a twentieth. Results are bit for bit the same. Clock counts are not:
+  - The rasterizer sets each triangle up with sequential multipliers (about 100 clocks) and steps plane equations by addition; each span takes 25 to 40 clocks before its pixels. Vertex coordinates, after the instance offset and window, must lie within ±2^18.
+  - A shader instruction takes one clock more (registers are read in a step of their own); `PBR_GGX` takes about 50 more.
+  - The ray tracer takes four clocks more per triangle and one more per box.
 - `CMD_DISPATCH_COMPUTE` is opcode `0C` and takes a grid. It briefly shared `09` with `SET_WINDOW` and took a wave count.
 - A wave started by a command sees pixel (0…7, 0) instead of wherever the rasterizer stopped.
 - `fb_wr_data` now carries the pixel in its own half of the word, selected by the new `fb_wr_strb`.

@@ -117,7 +117,7 @@ Eight cores, each with 256 registers of four Q16.16 lanes and a shared 1,024-ins
 | `55` | `EMIT` | publish `v254` and carry on |
 | `5F` | `HALT` | publish `v254` and stop |
 
-Opcodes `0E`, `0F`, `17` and `18` work through the lanes one by one, 17 to 50 clocks each; bits 5:4 of the instruction limit them to the first one, two or three lanes (0 = all four). FADD, FSUB, FMIN, FMAX and CMP_* work on integers too.
+Every instruction takes at least four clocks: fetch, read the registers, execute, write back. Opcodes `0E`, `0F`, `17` and `18` work through the lanes one by one, 17 to 50 clocks each; bits 5:4 of the instruction limit them to the first one, two or three lanes (0 = all four). FADD, FSUB, FMIN, FMAX and CMP_* work on integers too.
 
 Programs can be written in assembly, or in BWGSL and compiled with BWGFGraphics' `bwgslc --target=bwgfgpu`; its `BWGSL_SPEC.md`, section 11, has the conventions. `make bwgsl` tests that path.
 
