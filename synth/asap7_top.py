@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Place and route the whole GPU on ASAP7, with its large blocks as macros.
 
-  python3 synth/asap7_top.py [--period PS] [--corner TT|SS] [--vt R|L|SL] [--work DIR]
+  python3 synth/asap7_top.py [--period PS] [--corner TT|SS] [--vt R|L|SL] [--groute] [--work DIR]
 
 After synth/asap7_pnr.py has run, at the same corner and cells, for tile_rasterizer, bvh_rt_unit and
 bwgf_shader_core: each left its outline and pins (blk.lef) and its timing seen from outside (blk.lib).
@@ -21,6 +21,8 @@ def opt(name, default):
     return default
 WORK = os.path.abspath(opt("--work", os.path.join(REPO, "obj_dir", "asap7")))
 PERIOD, CORNER, VT = float(opt("--period", "2773")), opt("--corner", "TT"), opt("--vt", "R")
+GROUTE = "--groute" in args
+if GROUTE: args.remove("--groute")
 UTIL = float(opt("--util", "40"))            # how full the space left for standard cells may be
 Y = os.environ.get("YOSYS", "yosys")
 PY = os.environ.get("OPENROAD_PYTHON", sys.executable)
@@ -119,15 +121,17 @@ d.readVerilog({net!r}); d.link("top")
 blk = d.getBlock()
 um = d.micronToDBU
 S = {sizes!r}
-# Floorplan: the ray tracer, the rasteriser and the shader cores (two columns of four) along the bottom with
-# channels between them; a band for the rest of the logic; the memory above, its pins facing the band.
+# Floorplan: along the bottom the ray tracer, the shader cores (four columns of two) and the rasteriser, with
+# channels between them; a band for the rest of the logic; the memory above, its pins facing the band. The
+# shader cores sit in the middle, under the memory's pins: eight of them read it.
 m, c = 10.0, 30.0
 cells = sum(i.getMaster().getWidth() * i.getMaster().getHeight() for i in blk.getInsts() if not i.getMaster().isBlock()) / um(1) ** 2
 sw, sh = S["shader_core"]
-xr = m + S["rt"][0] + c; xs = xr + S["raster"][0] + c
-Wb = xs + 2 * sw + c
-Hb = max(S["rt"][1], S["raster"][1], 4 * sh + 3 * c)
+xs = m + S["rt"][0] + c; xr = xs + 4 * (sw + c)
+Wb = xr + S["raster"][0]
+Hb = max(S["rt"][1], S["raster"][1], 2 * sh + c)
 W = max(Wb, S["l1_sram"][0]) + 2 * m
+Hs = Hb - (2 * sh + c)                                    # the cores stand at the top of the bottom band
 free = W * Hb - S["rt"][0] * S["rt"][1] - S["raster"][0] * S["raster"][1] - 8 * sw * sh      # channels and corners of the bottom band
 G = max(100.0, (cells / ({UTIL} / 100.0) - 0.5 * free) / W)                                      # height of the logic band
 H = m + Hb + G + S["l1_sram"][1] + m
@@ -145,12 +149,12 @@ where = {{"rt": (m, m), "raster": (xr, m), "l1_sram": ((W - S["l1_sram"][0]) / 2
 for i in blk.getInsts():
     n = i.getMaster().getName()
     if n in where: xy = where[n]
-    elif n == "shader_core": k = cores.index(i.getName()); xy = (xs + (k % 2) * (sw + c), m + (k // 2) * (sh + c))
+    elif n == "shader_core": k = cores.index(i.getName()); xy = (xs + (k % 4) * (sw + c), m + Hs + (k // 4) * (sh + c))
     else: continue
     i.setOrient("R0"); i.setLocation(snap(xy[0], 432), snap(xy[1], 270)); i.setPlacementStatus("FIRM")
     print("MACRO", n, i.getName(), xy, flush=True)
 print("FLOORPLAN die %.0f x %.0f um, logic band %.0f um high, %.0f um2 of standard cells" % (W, H, G, cells), flush=True)
-d.evalTclString('set ::P {{{P}}}; set ::VT {VT}; set ::PERIOD {PERIOD}; set ::OUT {{{out}}}')
+d.evalTclString('set ::P {{{P}}}; set ::VT {VT}; set ::PERIOD {PERIOD}; set ::GROUTE {int(GROUTE)}; set ::OUT {{{out}}}')
 buf = ""
 for line in open({REPO!r} + "/synth/asap7_top.tcl").read().splitlines(True):
     buf += line

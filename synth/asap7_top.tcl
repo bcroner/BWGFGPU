@@ -65,18 +65,22 @@ stage timing_repair
 reports
 write_db $::OUT/placed.odb
 
-# no pin_access step here: at this size it alone takes 8.5 GB
-global_route -congestion_iterations 30 -congestion_report_file $::OUT/congestion.rpt
-estimate_parasitics -global_routing
-stage global_route
-reports
-write_db $::OUT/global_route.odb
-repair_timing -setup -hold -hold_margin 0.01
-detailed_placement
-global_route -congestion_iterations 30 -congestion_report_file $::OUT/congestion.rpt
-estimate_parasitics -global_routing
-stage global_route2
-reports
+# Global routing of the whole die needs more than 15 GB; it runs only when asked for (--groute). Without it the
+# wires are estimated from the placement, as they are before routing in any flow.
+if {$::GROUTE} {
+  # no pin_access step here: at this size it alone takes 8.5 GB
+  global_route -congestion_iterations 30 -congestion_report_file $::OUT/congestion.rpt
+  estimate_parasitics -global_routing
+  stage global_route
+  reports
+  write_db $::OUT/global_route.odb
+  repair_timing -setup -hold -hold_margin 0.01
+  detailed_placement
+  global_route -congestion_iterations 30 -congestion_report_file $::OUT/congestion.rpt
+  estimate_parasitics -global_routing
+  stage global_route2
+  reports
+}
 report_design_area
 write_db $::OUT/final.odb
 write_def $::OUT/final.def
