@@ -17,7 +17,7 @@
 // All SRAM buffers are indexed by window-local pixel; the framebuffer address uses the full target.
 module tile_rasterizer (
     input  logic        clk,
-    input  logic        rst_n,
+    input  logic        rst_ni,        // reset as it arrives; rst_n below is its copy kept here
     input  logic        start,
     input  logic        clear_op,          // 1 = CMD_CLEAR, 0 = draw
     input  logic [2:0]  clear_mask,        // [0] depth, [1] colour, [2] shadow and reflection buffers
@@ -54,6 +54,13 @@ module tile_rasterizer (
     output logic [31:0] fb_wr_data,
     input  logic        fb_wr_ready
 );
+    // The block keeps its own copy of reset and of the window settings. Across the whole GPU these arrive over
+    // millimetres of wire; from here they start a clock period beside the logic that uses them. Reset still
+    // takes hold at once and lets go on a clock edge, one clock later than outside.
+    logic rst_n;
+    always_ff @(posedge clk or negedge rst_ni) if (!rst_ni) rst_n <= 1'b0; else rst_n <= 1'b1;
+    logic [15:0] win_x_q, win_y_q, fb_width_q;
+    always_ff @(posedge clk) begin win_x_q <= win_x; win_y_q <= win_y; fb_width_q <= fb_width; end
     localparam logic [17:0] INST_BASE = 18'h08000, ROP_BASE = 18'h14000, REFL_BASE = 18'h18000, SHADOW_BASE = 18'h1C000, Z_BASE = 18'h20000;
     localparam int AW  = 21;     // differences of two vertex coordinates, signed
     localparam int PWW = 46;     // edge functions
@@ -98,7 +105,7 @@ module tile_rasterizer (
     wire [31:0] total_px = 32'(render_w) * 32'(render_h);
 
     function automatic logic [63:0] fb_addr(input logic [15:0] x, input logic [15:0] y);
-        return fb_base + ({32'd0, ((32'(y) + 32'(win_y)) * 32'(fb_width)) + 32'(x) + 32'(win_x)} << 2);
+        return fb_base + ({32'd0, ((32'(y) + 32'(win_y_q)) * 32'(fb_width_q)) + 32'(x) + 32'(win_x_q)} << 2);
     endfunction
 
     // x / 255 for x < 65535, without a divider
@@ -391,8 +398,8 @@ module tile_rasterizer (
                     if (!v_word_idx[0]) begin
                         automatic logic signed [31:0] tz = $signed({16'd0, sram_rdata[47:32]}) + inst_dz;
                         automatic logic [15:0] z_eff = (tz < 32'sd256) ? 16'h0100 : ((tz > 32'sd65535) ? 16'hFFFF : tz[15:0]);
-                        vx[v_word_idx[2:1]] <= $signed({16'd0, sram_rdata[15:0]})  + inst_dx - $signed({16'd0, win_x});
-                        vy[v_word_idx[2:1]] <= $signed({16'd0, sram_rdata[31:16]}) + inst_dy - $signed({16'd0, win_y});
+                        vx[v_word_idx[2:1]] <= $signed({16'd0, sram_rdata[15:0]})  + inst_dx - $signed({16'd0, win_x_q});
+                        vy[v_word_idx[2:1]] <= $signed({16'd0, sram_rdata[31:16]}) + inst_dy - $signed({16'd0, win_y_q});
                         vz[v_word_idx[2:1]] <= z_eff;
                         wi_start <= 3'b001 << v_word_idx[2:1]; wi_num <= 33'd1073741824; wi_den <= z_eff; wi_cnt <= 6'd33;
                     end else begin
