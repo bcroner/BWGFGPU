@@ -68,7 +68,7 @@ timing:
 	python3 synth/asap7_timing.py --limit $(TIMING_PS)
 
 # Place and route the three largest blocks on ASAP7 with OpenROAD, then place the whole GPU around them.
-# Add CORNER=SS PNR_PS=4000 by hand for the slow corner (see docs/TIMING.md).
+# For the slow corner run both scripts by hand with --corner SS --period 4000 (see docs/TIMING.md).
 # After `make timing`. Needs `pip install openroad` (OPENROAD_PYTHON=python that has it) and ASAP7=a copy of
 # OpenROAD-flow-scripts' flow/platforms/asap7. About 25 minutes and 8 GB for each large block.
 PNR_PS ?= 2773
